@@ -3,6 +3,7 @@ module github.com/firstaxel/monitoring
 go 1.27.2
 
 require (
+	connectrpc.com/connect v1.21.1
 	github.com/aarondl/null/v9 v9.0.1
 	github.com/go-chi/chi/v5 v5.3.2
 	github.com/jackc/pgx/v5 v5.11.0
@@ -11,6 +12,7 @@ require (
 	github.com/mattn/go-isatty v0.0.24
 	golang.org/x/sync v0.24.0
 	golang.org/x/sys v0.49.0
+	google.golang.org/protobuf v1.36.12
 )
 
 require (

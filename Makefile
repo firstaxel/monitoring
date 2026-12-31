@@ -1,6 +1,8 @@
 # Tool versions. Keep GOLANGCI_LINT_VERSION in sync with .github/workflows/ci.yaml.
 GOLANGCI_LINT_VERSION := v2.14.0
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+BUF_VERSION := v1.50.0
+BUF := go run github.com/bufbuild/buf/cmd/buf@$(BUF_VERSION)
 GOOSE_VERSION := v3.29.0
 GOOSE_BIN := go run github.com/pressly/goose/v3/cmd/goose@$(GOOSE_VERSION)
 GOOSE := $(GOOSE_BIN) -dir pkg/db/migrations
@@ -18,7 +20,7 @@ LOAD_JOURNAL_DATABASE_URL := [ -n "$$JOURNAL_DATABASE_URL" ] || { set -a; . ./.e
 help: ## Show available targets
 	@awk 'BEGIN { FS = ":.*## " } /^[a-zA-Z_-]+:.*## / { printf "  %-14s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
-.PHONY: dev build generate fix format lint test
+.PHONY: dev build generate proto fix format lint test
 
 dev: ## Run the application
 	go run ./cmd/monitoring
@@ -26,8 +28,12 @@ dev: ## Run the application
 build: ## Compile the binary to bin/monitoring
 	go build -trimpath -o bin/monitoring ./cmd/monitoring
 
-generate: ## Run code generation
+generate: proto ## Run code generation
 	go generate ./...
+
+proto: ## Lint and generate Protobuf / Connect-Go stubs
+	$(BUF) lint
+	$(BUF) generate
 
 fix: ## Modernize code with go fix
 	go fix ./...
