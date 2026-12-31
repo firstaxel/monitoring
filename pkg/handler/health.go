@@ -1,4 +1,4 @@
-// Package handler provides HTTP handlers for the application.
+// Package handler provides HTTP and Connect-Go RPC handlers for the application.
 package handler
 
 import (
@@ -26,12 +26,30 @@ func Live(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// Ready returns a handler that reports whether the service can take
-// traffic by pinging its backing service.
-func Ready(p Pinger) http.HandlerFunc {
+// Ready returns a handler that reports whether the service can take traffic by
+// pinging every provided backing service. Nil pingers are skipped; if no
+// pingers are provided or any ping fails, it responds with 503.
+func Ready(pingers ...Pinger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if err := p.Ping(r.Context()); err != nil {
-			slog.WarnContext(r.Context(), "readiness check failed", slog.Any("error", err))
+		checked := 0
+
+		for _, p := range pingers {
+			if p == nil {
+				continue
+			}
+
+			checked++
+
+			if err := p.Ping(r.Context()); err != nil {
+				slog.WarnContext(r.Context(), "readiness check failed", slog.Any("error", err))
+				respond.Error(r.Context(), w, http.StatusServiceUnavailable, "unavailable")
+
+				return
+			}
+		}
+
+		if checked == 0 {
+			slog.WarnContext(r.Context(), "readiness check has no configured dependencies")
 			respond.Error(r.Context(), w, http.StatusServiceUnavailable, "unavailable")
 
 			return
