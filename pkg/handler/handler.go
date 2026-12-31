@@ -2,75 +2,142 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
+	"time"
+
+	"connectrpc.com/connect"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/firstaxel/monitoring/pkg/apperr"
-	"github.com/firstaxel/monitoring/pkg/respond"
 )
 
-// Service defines the service methods used by Handler.
-type Service interface {
-	Example(ctx context.Context) (int32, error)
-}
-
-// Handler serves HTTP requests using the service layer.
-type Handler struct {
-	svc Service
-}
-
-// New creates a Handler backed by the given service.
-func New(svc Service) *Handler {
-	return &Handler{
-		svc: svc,
-	}
-}
-
-type exampleResponse struct {
-	Result int32 `json:"result"`
-}
-
-// GetExample handles GET /api/example and returns the result of the
-// example query.
-func (h *Handler) GetExample(w http.ResponseWriter, r *http.Request) {
-	result, err := h.svc.Example(r.Context())
-	if err != nil {
-		writeError(r.Context(), w, err)
-
-		return
+// toConnectError maps application and sentinel errors to Connect-Go RPC errors.
+// Unexpected internal errors are logged with context and masked from callers.
+func toConnectError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
 	}
 
-	respond.JSON(r.Context(), w, http.StatusOK, exampleResponse{
-		Result: result,
-	})
-}
+	if _, ok := errors.AsType[*connect.Error](err); ok {
+		return err
+	}
 
-// writeError maps err to an HTTP error response. An apperr.Error keeps its
-// status and message, sentinel errors map to their conventional statuses,
-// and any other error is logged and reported as an internal error.
-func writeError(ctx context.Context, w http.ResponseWriter, err error) {
 	if appErr, ok := errors.AsType[*apperr.Error](err); ok {
+		code := connectCodeFromAppErr(appErr)
 		if appErr.Status >= http.StatusInternalServerError {
-			slog.ErrorContext(ctx, "request failed", slog.Any("error", err))
+			slog.ErrorContext(ctx, "rpc failed", slog.Any("error", err))
 		}
 
-		respond.Error(ctx, w, appErr.Status, appErr.Message)
+		msg := strings.TrimSpace(appErr.Message)
+		if msg == "" {
+			msg = http.StatusText(appErr.Status)
+		}
 
-		return
+		if msg == "" {
+			msg = "internal error"
+		}
+
+		return connect.NewError(code, errors.New(msg))
 	}
 
 	switch {
-	case errors.Is(err, apperr.ErrValidation):
-		respond.Error(ctx, w, http.StatusBadRequest, apperr.ErrValidation.Error())
-	case errors.Is(err, apperr.ErrUnauthorized):
-		respond.Error(ctx, w, http.StatusUnauthorized, apperr.ErrUnauthorized.Error())
 	case errors.Is(err, apperr.ErrNotFound):
-		respond.Error(ctx, w, http.StatusNotFound, apperr.ErrNotFound.Error())
+		return connect.NewError(connect.CodeNotFound, errors.New(apperr.ErrNotFound.Error()))
+	case errors.Is(err, apperr.ErrValidation):
+		return connect.NewError(connect.CodeInvalidArgument, errors.New(apperr.ErrValidation.Error()))
 	case errors.Is(err, apperr.ErrConflict):
-		respond.Error(ctx, w, http.StatusConflict, apperr.ErrConflict.Error())
+		return connect.NewError(connect.CodeAborted, errors.New(apperr.ErrConflict.Error()))
+	case errors.Is(err, apperr.ErrUnauthorized):
+		return connect.NewError(connect.CodeUnauthenticated, errors.New(apperr.ErrUnauthorized.Error()))
+	case errors.Is(err, context.Canceled):
+		return connect.NewError(connect.CodeCanceled, errors.New("request canceled"))
+	case errors.Is(err, context.DeadlineExceeded):
+		return connect.NewError(connect.CodeDeadlineExceeded, errors.New("deadline exceeded"))
 	default:
-		slog.ErrorContext(ctx, "request failed", slog.Any("error", err))
-		respond.Error(ctx, w, http.StatusInternalServerError, "internal error")
+		slog.ErrorContext(ctx, "rpc failed", slog.Any("error", err))
+
+		return connect.NewError(connect.CodeInternal, errors.New("internal error"))
 	}
+}
+
+func connectCodeFromAppErr(appErr *apperr.Error) connect.Code {
+	switch {
+	case errors.Is(appErr, apperr.ErrNotFound):
+		return connect.CodeNotFound
+	case errors.Is(appErr, apperr.ErrValidation):
+		return connect.CodeInvalidArgument
+	case errors.Is(appErr, apperr.ErrConflict):
+		return connect.CodeAborted
+	case errors.Is(appErr, apperr.ErrUnauthorized):
+		return connect.CodeUnauthenticated
+	}
+
+	switch appErr.Status {
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		return connect.CodeInvalidArgument
+	case http.StatusUnauthorized:
+		return connect.CodeUnauthenticated
+	case http.StatusForbidden:
+		return connect.CodePermissionDenied
+	case http.StatusNotFound:
+		return connect.CodeNotFound
+	case http.StatusConflict:
+		return connect.CodeAborted
+	case http.StatusTooManyRequests:
+		return connect.CodeResourceExhausted
+	case http.StatusNotImplemented:
+		return connect.CodeUnimplemented
+	case http.StatusServiceUnavailable:
+		return connect.CodeUnavailable
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+		return connect.CodeDeadlineExceeded
+	default:
+		return connect.CodeInternal
+	}
+}
+
+func resolveTenantID(reqTenant *string, defaultTenantID string) string {
+	if reqTenant != nil {
+		if trimmed := strings.TrimSpace(*reqTenant); trimmed != "" {
+			return trimmed
+		}
+	}
+
+	return strings.TrimSpace(defaultTenantID)
+}
+
+func optionalTimestamp(t time.Time) *timestamppb.Timestamp {
+	if t.IsZero() {
+		return nil
+	}
+
+	return timestamppb.New(t)
+}
+
+func optionalTimestampPtr(t *time.Time) *timestamppb.Timestamp {
+	if t == nil || t.IsZero() {
+		return nil
+	}
+
+	return timestamppb.New(*t)
+}
+
+func optionalJSONString(raw json.RawMessage) *string {
+	if len(raw) == 0 {
+		return nil
+	}
+
+	return new(string(raw))
+}
+
+func cloneStringPtr(s *string) *string {
+	if s == nil {
+		return nil
+	}
+
+	return new(*s)
 }
