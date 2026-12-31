@@ -60,33 +60,36 @@ var (
 )
 
 type pgSnapshot struct {
-	Operation     string               `json:"operation"`
-	Schema        string               `json:"schema"`
-	Table         string               `json:"table"`
-	PrimaryKeys   []string             `json:"primary_keys"`
-	Columns       []string             `json:"columns"`
-	Rows          []map[string]*string `json:"rows"`
-	ExplicitPKs   []map[string]string  `json:"explicit_pks,omitempty"`
-	ReturningCols map[string]string    `json:"returning_cols,omitempty"`
+	Operation             string               `json:"operation"`
+	Schema                string               `json:"schema"`
+	Table                 string               `json:"table"`
+	PrimaryKeys           []string             `json:"primary_keys"`
+	Columns               []string             `json:"columns"`
+	OverridingSystemValue bool                 `json:"overriding_system_value,omitempty"`
+	Rows                  []map[string]*string `json:"rows"`
+	ExplicitPKs           []map[string]string  `json:"explicit_pks,omitempty"`
+	ReturningCols         map[string]string    `json:"returning_cols,omitempty"`
 }
 
 type pgInversePlan struct {
-	Adapter     string               `json:"adapter"`
-	Action      string               `json:"action"`
-	Schema      string               `json:"schema"`
-	Table       string               `json:"table"`
-	PrimaryKeys []string             `json:"primary_keys"`
-	Columns     []string             `json:"columns,omitempty"`
-	Rows        []map[string]*string `json:"rows"`
+	Adapter               string               `json:"adapter"`
+	Action                string               `json:"action"`
+	Schema                string               `json:"schema"`
+	Table                 string               `json:"table"`
+	PrimaryKeys           []string             `json:"primary_keys"`
+	Columns               []string             `json:"columns,omitempty"`
+	OverridingSystemValue bool                 `json:"overriding_system_value,omitempty"`
+	Rows                  []map[string]*string `json:"rows"`
 }
 
 type pgTableMeta struct {
-	oid             uint32
-	schema          string
-	table           string
-	primaryKeys     []string
-	allColumns      []string
-	writableColumns []string
+	oid               uint32
+	schema            string
+	table             string
+	primaryKeys       []string
+	allColumns        []string
+	writableColumns   []string
+	hasAlwaysIdentity bool
 }
 
 // NewPostgres connects to targetDatabaseURL via pgxpool, verifies connectivity
@@ -182,11 +185,12 @@ func (p *Postgres) CaptureBeforeState(ctx context.Context, _ string, args json.R
 	}
 
 	snap := pgSnapshot{
-		Operation:   stmt.op,
-		Schema:      meta.schema,
-		Table:       meta.table,
-		PrimaryKeys: meta.primaryKeys,
-		Columns:     meta.writableColumns,
+		Operation:             stmt.op,
+		Schema:                meta.schema,
+		Table:                 meta.table,
+		PrimaryKeys:           meta.primaryKeys,
+		Columns:               meta.writableColumns,
+		OverridingSystemValue: meta.hasAlwaysIdentity,
 	}
 
 	switch stmt.op {
@@ -221,7 +225,17 @@ func (p *Postgres) CaptureBeforeState(ctx context.Context, _ string, args json.R
 			snap.ReturningCols = returningCols
 		}
 
-	case pgOpUpdate, pgOpDelete:
+	case pgOpUpdate:
+		if err := validateUpdateTargets(stmt, meta); err != nil {
+			return nil, err
+		}
+		rows, err := selectRowsByWhere(ctx, tx, meta.schema, meta.table, stmt.only, stmt.alias, stmt.whereSQL)
+		if err != nil {
+			return nil, err
+		}
+		snap.Rows = rows
+
+	case pgOpDelete:
 		rows, err := selectRowsByWhere(ctx, tx, meta.schema, meta.table, stmt.only, stmt.alias, stmt.whereSQL)
 		if err != nil {
 			return nil, err
@@ -268,12 +282,13 @@ func (p *Postgres) CaptureAfterState(ctx context.Context, _ string, args json.Ra
 	}
 
 	snap := pgSnapshot{
-		Operation:   stmt.op,
-		Schema:      meta.schema,
-		Table:       meta.table,
-		PrimaryKeys: meta.primaryKeys,
-		Columns:     meta.writableColumns,
-		Rows:        []map[string]*string{},
+		Operation:             stmt.op,
+		Schema:                meta.schema,
+		Table:                 meta.table,
+		PrimaryKeys:           meta.primaryKeys,
+		Columns:               meta.writableColumns,
+		OverridingSystemValue: meta.hasAlwaysIdentity,
+		Rows:                  []map[string]*string{},
 	}
 
 	switch stmt.op {
@@ -414,13 +429,14 @@ func (*Postgres) BuildInversePlan(_ string, _ json.RawMessage, beforeState json.
 		}
 
 		return marshalPGPlan(pgInversePlan{
-			Adapter:     postgresAdapterName,
-			Action:      pgActionInsertRows,
-			Schema:      before.Schema,
-			Table:       before.Table,
-			PrimaryKeys: before.PrimaryKeys,
-			Columns:     before.Columns,
-			Rows:        before.Rows,
+			Adapter:               postgresAdapterName,
+			Action:                pgActionInsertRows,
+			Schema:                before.Schema,
+			Table:                 before.Table,
+			PrimaryKeys:           before.PrimaryKeys,
+			Columns:               before.Columns,
+			OverridingSystemValue: before.OverridingSystemValue,
+			Rows:                  before.Rows,
 		})
 
 	default:
@@ -465,7 +481,7 @@ func (p *Postgres) ExecuteRollback(ctx context.Context, inversePlan json.RawMess
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	for i, row := range plan.Rows {
-		stmtSQL, params, err := buildInverseSQL(plan.Action, tableIdent, plan.PrimaryKeys, plan.Columns, row)
+		stmtSQL, params, err := buildInverseSQL(plan.Action, tableIdent, plan.PrimaryKeys, plan.Columns, plan.OverridingSystemValue, row)
 		if err != nil {
 			return fmt.Errorf("postgres adapter: build rollback statement for row %d: %w", i, err)
 		}
@@ -589,7 +605,7 @@ func introspectTable(ctx context.Context, tx pgx.Tx, schema, table string) (pgTa
 	}
 
 	colRows, err := tx.Query(ctx, `
-		SELECT a.attname, a.attgenerated::text
+		SELECT a.attname, a.attgenerated::text, a.attidentity::text
 		FROM pg_catalog.pg_attribute a
 		WHERE a.attrelid = $1
 		  AND a.attnum > 0
@@ -602,20 +618,25 @@ func introspectTable(ctx context.Context, tx pgx.Tx, schema, table string) (pgTa
 	defer colRows.Close()
 
 	var (
-		allCols      []string
-		writableCols []string
+		allCols           []string
+		writableCols      []string
+		hasAlwaysIdentity bool
 	)
 	for colRows.Next() {
 		var (
 			name      string
 			generated string
+			identity  string
 		)
-		if err := colRows.Scan(&name, &generated); err != nil {
+		if err := colRows.Scan(&name, &generated, &identity); err != nil {
 			return pgTableMeta{}, fmt.Errorf("postgres adapter: scan table column: %w", err)
 		}
 		allCols = append(allCols, name)
 		if generated == "" {
 			writableCols = append(writableCols, name)
+			if identity == "a" {
+				hasAlwaysIdentity = true
+			}
 		}
 	}
 	if err := colRows.Err(); err != nil {
@@ -623,12 +644,13 @@ func introspectTable(ctx context.Context, tx pgx.Tx, schema, table string) (pgTa
 	}
 
 	return pgTableMeta{
-		oid:             oid,
-		schema:          resolvedSchema,
-		table:           resolvedTable,
-		primaryKeys:     pks,
-		allColumns:      allCols,
-		writableColumns: writableCols,
+		oid:               oid,
+		schema:            resolvedSchema,
+		table:             resolvedTable,
+		primaryKeys:       pks,
+		allColumns:        allCols,
+		writableColumns:   writableCols,
+		hasAlwaysIdentity: hasAlwaysIdentity,
 	}, nil
 }
 
@@ -644,8 +666,9 @@ func selectRowsByWhere(ctx context.Context, tx pgx.Tx, schema, table string, onl
 		b.WriteString(pgx.Identifier{alias}.Sanitize())
 	}
 	if strings.TrimSpace(whereSQL) != "" {
-		b.WriteString(" WHERE ")
+		b.WriteString(" WHERE (")
 		b.WriteString(whereSQL)
+		b.WriteByte(')')
 	}
 	b.WriteString(" LIMIT ")
 	b.WriteString(strconv.Itoa(maxSnapshotRows + 1))
@@ -731,7 +754,7 @@ func queryTextRows(ctx context.Context, tx pgx.Tx, query string, params ...any) 
 	return result, nil
 }
 
-func buildInverseSQL(action, tableIdent string, primaryKeys, columns []string, row map[string]*string) (string, []any, error) {
+func buildInverseSQL(action, tableIdent string, primaryKeys, columns []string, overridingSystemValue bool, row map[string]*string) (string, []any, error) {
 	switch action {
 	case pgActionDeleteRows:
 		var b strings.Builder
@@ -815,7 +838,11 @@ func buildInverseSQL(action, tableIdent string, primaryKeys, columns []string, r
 			b.WriteString(pgx.Identifier{col}.Sanitize())
 			params = append(params, nullableParam(row[col]))
 		}
-		b.WriteString(") VALUES (")
+		if overridingSystemValue {
+			b.WriteString(") OVERRIDING SYSTEM VALUE VALUES (")
+		} else {
+			b.WriteString(") VALUES (")
+		}
 		for i := range insertCols {
 			if i > 0 {
 				b.WriteString(", ")
@@ -883,10 +910,12 @@ func orderedRowColumns(columns []string, row map[string]*string) []string {
 
 func extractInsertedPKRows(before pgSnapshot, afterState json.RawMessage, existingPKs map[string]struct{}) []map[string]*string {
 	var candidates []map[string]*string
+	authoritativeAfter := false
 
 	if len(afterState) > 0 {
 		var after pgSnapshot
-		if err := json.Unmarshal(afterState, &after); err == nil && after.Operation == pgOpInsert && len(after.Rows) > 0 {
+		if err := json.Unmarshal(afterState, &after); err == nil && after.Operation == pgOpInsert {
+			authoritativeAfter = true
 			for _, row := range after.Rows {
 				pkRow, ok := projectPKRow(row, before.PrimaryKeys)
 				if !ok {
@@ -902,7 +931,7 @@ func extractInsertedPKRows(before pgSnapshot, afterState json.RawMessage, existi
 		}
 	}
 
-	if len(candidates) == 0 && len(before.ExplicitPKs) > 0 {
+	if !authoritativeAfter && len(candidates) == 0 && len(before.ExplicitPKs) > 0 {
 		for _, tuple := range before.ExplicitPKs {
 			candidates = append(candidates, stringMapToPtrMap(tuple))
 		}
@@ -1227,6 +1256,7 @@ type parsedWriteSQL struct {
 	alias         string
 	whereSQL      string
 	columns       []string
+	setColumns    []string
 	valueTuples   [][]sqlLiteral
 	returningAll  bool
 	returningCols map[string]string
@@ -1626,12 +1656,18 @@ func parseUpdateSQL(sqlText string, tokens []sqlToken) (parsedWriteSQL, error) {
 		return parsedWriteSQL{}, errors.New("postgres adapter: UPDATE SET clause is empty")
 	}
 
+	setColumns, err := parseUpdateSetColumns(tokens[setStart:setEnd])
+	if err != nil {
+		return parsedWriteSQL{}, err
+	}
+
 	parsed := parsedWriteSQL{
-		op:     pgOpUpdate,
-		schema: schema,
-		table:  table,
-		only:   only,
-		alias:  alias,
+		op:         pgOpUpdate,
+		schema:     schema,
+		table:      table,
+		only:       only,
+		alias:      alias,
+		setColumns: setColumns,
 	}
 
 	if whereIdx >= 0 {
@@ -2043,23 +2079,156 @@ func extractReturningItem(item []sqlToken) (colName, alias string) {
 
 func splitTopLevelComma(tokens []sqlToken) [][]sqlToken {
 	var (
-		parts [][]sqlToken
-		start = 0
-		depth = 0
+		parts        [][]sqlToken
+		start        = 0
+		parenDepth   = 0
+		bracketDepth = 0
 	)
 	for i, tok := range tokens {
 		switch {
 		case tok.isSymbol("("):
-			depth++
+			parenDepth++
 		case tok.isSymbol(")"):
-			depth--
-		case tok.isSymbol(",") && depth == 0:
+			parenDepth--
+		case tok.isSymbol("["):
+			bracketDepth++
+		case tok.isSymbol("]"):
+			bracketDepth--
+		case tok.isSymbol(",") && parenDepth == 0 && bracketDepth == 0:
 			parts = append(parts, tokens[start:i])
 			start = i + 1
 		}
 	}
 	parts = append(parts, tokens[start:])
 	return parts
+}
+
+func parseUpdateSetColumns(setTokens []sqlToken) ([]string, error) {
+	assignments := splitTopLevelComma(setTokens)
+	var cols []string
+
+	for _, item := range assignments {
+		if len(item) == 0 {
+			return nil, errors.New("postgres adapter: empty assignment in UPDATE SET clause")
+		}
+
+		eqIdx := -1
+		parenDepth := 0
+		bracketDepth := 0
+		for i, tok := range item {
+			switch {
+			case tok.isSymbol("("):
+				parenDepth++
+			case tok.isSymbol(")"):
+				parenDepth--
+			case tok.isSymbol("["):
+				bracketDepth++
+			case tok.isSymbol("]"):
+				bracketDepth--
+			case tok.isSymbol("=") && parenDepth == 0 && bracketDepth == 0:
+				eqIdx = i
+			}
+			if eqIdx >= 0 {
+				break
+			}
+		}
+
+		if eqIdx <= 0 || eqIdx >= len(item)-1 {
+			return nil, errors.New("postgres adapter: invalid UPDATE SET assignment; expected column = expression")
+		}
+
+		lhs := item[:eqIdx]
+		if lhs[0].isSymbol("(") {
+			if len(lhs) < 3 || !lhs[len(lhs)-1].isSymbol(")") {
+				return nil, errors.New("postgres adapter: invalid multi-column target in UPDATE SET clause")
+			}
+			subTargets := splitTopLevelComma(lhs[1 : len(lhs)-1])
+			for _, sub := range subTargets {
+				col, err := parseSetTargetColumn(sub)
+				if err != nil {
+					return nil, err
+				}
+				cols = append(cols, col)
+			}
+			continue
+		}
+
+		col, err := parseSetTargetColumn(lhs)
+		if err != nil {
+			return nil, err
+		}
+		cols = append(cols, col)
+	}
+
+	return cols, nil
+}
+
+func parseSetTargetColumn(target []sqlToken) (string, error) {
+	if len(target) == 0 || !target[0].isIdentLike() {
+		return "", errors.New("postgres adapter: expected target column identifier in UPDATE SET clause")
+	}
+
+	// Validate optional PostgreSQL indirection (.field or [subscript]) after the column name.
+	for i := 1; i < len(target); {
+		switch {
+		case target[i].isSymbol("."):
+			if i+1 >= len(target) || !target[i+1].isIdentLike() {
+				return "", errors.New("postgres adapter: invalid field indirection in UPDATE SET target")
+			}
+			i += 2
+		case target[i].isSymbol("["):
+			depth := 1
+			i++
+			for i < len(target) && depth > 0 {
+				switch {
+				case target[i].isSymbol("["):
+					depth++
+				case target[i].isSymbol("]"):
+					depth--
+				}
+				i++
+			}
+			if depth != 0 {
+				return "", errors.New("postgres adapter: unclosed '[' in UPDATE SET target")
+			}
+		default:
+			return "", fmt.Errorf("postgres adapter: unexpected token %q in UPDATE SET target", target[i].raw)
+		}
+	}
+
+	return target[0].value, nil
+}
+
+func validateUpdateTargets(stmt parsedWriteSQL, meta pgTableMeta) error {
+	pkSet := make(map[string]struct{}, len(meta.primaryKeys))
+	for _, pk := range meta.primaryKeys {
+		pkSet[pk] = struct{}{}
+	}
+
+	hasWritableNonPK := false
+	for _, col := range meta.writableColumns {
+		if _, isPK := pkSet[col]; !isPK {
+			hasWritableNonPK = true
+			break
+		}
+	}
+	if !hasWritableNonPK {
+		return fmt.Errorf(
+			"postgres adapter: table %s has no writable non-primary-key columns to restore on UPDATE",
+			formatTableName(meta.schema, meta.table),
+		)
+	}
+
+	for _, col := range stmt.setColumns {
+		if _, isPK := pkSet[col]; isPK {
+			return fmt.Errorf(
+				"postgres adapter: UPDATE on %s modifies primary key column %q, which is not supported for snapshotting",
+				formatTableName(meta.schema, meta.table), col,
+			)
+		}
+	}
+
+	return nil
 }
 
 func extractWhereSlice(sqlText string, whereTokens []sqlToken) (string, error) {

@@ -640,6 +640,9 @@ func renderPathTemplate(tmpl string, args map[string]any) (string, error) {
 			if strVal == "" {
 				return "", fmt.Errorf("rest adapter: path template placeholder %q must not be empty", key)
 			}
+			if strVal == "." || strVal == ".." {
+				return "", fmt.Errorf("rest adapter: path template placeholder %q must not be %q", key, strVal)
+			}
 
 			b.WriteString(url.PathEscape(strVal))
 			i += end + 2
@@ -704,6 +707,10 @@ func buildCreatedResourceURL(route policy.RESTAdapterConfig, args map[string]any
 }
 
 func appendURLPathSegment(rawURL, segment string) (string, error) {
+	if segment == "" || segment == "." || segment == ".." {
+		return "", fmt.Errorf("rest adapter: invalid resource path segment %q", segment)
+	}
+
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return "", fmt.Errorf("rest adapter: parse url %q: %w", rawURL, err)
