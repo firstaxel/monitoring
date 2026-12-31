@@ -9,6 +9,7 @@ import (
 	null "github.com/aarondl/null/v9"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/firstaxel/monitoring/pkg/adapter"
 	"github.com/firstaxel/monitoring/pkg/db"
 	journalsqlc "github.com/firstaxel/monitoring/pkg/db/journal/sqlc"
 )
@@ -103,6 +104,10 @@ func (s *JournalService) rollback(ctx context.Context, tenantID, runID string, t
 		Steps:     make([]RollbackStepResult, 0, len(candidates)),
 	}
 
+	if targetSeq != nil && len(candidates) == 0 {
+		return result, nil
+	}
+
 	for _, candidate := range candidates {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			if result.RolledBackCount > 0 {
@@ -140,7 +145,13 @@ func (s *JournalService) rollback(ctx context.Context, tenantID, runID string, t
 			continue
 		}
 
-		connAdapter, ok := s.adapters.ByName(candidate.AdapterName)
+		var (
+			connAdapter adapter.ConnectorAdapter
+			ok          bool
+		)
+		if s.adapters != nil {
+			connAdapter, ok = s.adapters.ByName(candidate.AdapterName)
+		}
 		if !ok || connAdapter == nil {
 			errMsg := fmt.Sprintf("adapter %q is not registered", candidate.AdapterName)
 
