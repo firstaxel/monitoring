@@ -355,8 +355,8 @@ func (f *Filesystem) snapshotFile(resolvedPath string) (fileSnapshot, error) {
 		return fileSnapshot{}, fmt.Errorf("filesystem adapter: stat %q: %w", resolvedPath, err)
 	}
 
-	if info.IsDir() {
-		return fileSnapshot{}, fmt.Errorf("filesystem adapter: path %q is a directory", resolvedPath)
+	if !info.Mode().IsRegular() {
+		return fileSnapshot{}, fmt.Errorf("filesystem adapter: path %q is not a regular file", resolvedPath)
 	}
 	if info.Size() > f.maxSnapshotBytes {
 		return fileSnapshot{}, fmt.Errorf(

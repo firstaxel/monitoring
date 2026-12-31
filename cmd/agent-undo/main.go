@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -28,7 +29,7 @@ import (
 
 const (
 	defaultCLIRunsLimit = 20
-	maxSummaryBytes     = 140
+	maxSummaryRunes     = 140
 )
 
 func main() {
@@ -145,7 +146,7 @@ func runProxy(ctx context.Context, config *bootstrap.Config, args []string) erro
 		targetCmd = fs.Arg(0)
 		targetArgs = fs.Args()[1:]
 	} else if fs.NArg() > 0 {
-		targetArgs = fs.Args()
+		return fmt.Errorf("proxy cannot combine --target with extra positional arguments %q", strings.Join(fs.Args(), " "))
 	}
 
 	policyDB, journalDB, err := bootstrap.ConnectDualDBs(ctx, config)
@@ -226,6 +227,16 @@ func runListRuns(ctx context.Context, config *bootstrap.Config, args []string) e
 		return fmt.Errorf("runs takes no positional arguments, got %q", strings.Join(fs.Args(), " "))
 	}
 
+	limit32, err := parseNonNegativeInt32Flag("limit", limit)
+	if err != nil {
+		return err
+	}
+
+	offset32, err := parseNonNegativeInt32Flag("offset", offset)
+	if err != nil {
+		return err
+	}
+
 	journalDB, err := bootstrap.ConnectJournalDB(ctx, config)
 	if err != nil {
 		return err
@@ -234,7 +245,7 @@ func runListRuns(ctx context.Context, config *bootstrap.Config, args []string) e
 
 	journalSvc := service.NewJournalService(journalDB, nil, nil)
 
-	runs, err := journalSvc.ListRuns(ctx, tenantID, int32(limit), int32(offset))
+	runs, err := journalSvc.ListRuns(ctx, tenantID, limit32, offset32)
 	if err != nil {
 		return fmt.Errorf("list runs: %w", err)
 	}
@@ -391,6 +402,15 @@ func runRollback(ctx context.Context, prog string, config *bootstrap.Config, arg
 		}
 	})
 
+	var toSeq32 int32
+	if toSeqSet {
+		var parseErr error
+		toSeq32, parseErr = parseNonNegativeInt32Flag("to-seq", toSeq)
+		if parseErr != nil {
+			return parseErr
+		}
+	}
+
 	runID := strings.TrimSpace(fs.Arg(0))
 
 	journalDB, err := bootstrap.ConnectJournalDB(ctx, config)
@@ -444,7 +464,7 @@ func runRollback(ctx context.Context, prog string, config *bootstrap.Config, arg
 
 	var result service.RollbackResult
 	if toSeqSet {
-		result, err = journalSvc.RollbackToSeq(ctx, tenantID, runID, int32(toSeq))
+		result, err = journalSvc.RollbackToSeq(ctx, tenantID, runID, toSeq32)
 	} else {
 		result, err = journalSvc.RollbackRun(ctx, tenantID, runID)
 	}
@@ -544,20 +564,33 @@ func summarizeJSON(raw json.RawMessage) string {
 
 	var compact bytes.Buffer
 	if err := json.Compact(&compact, trimmed); err == nil {
-		return truncateText(compact.String(), maxSummaryBytes)
+		return truncateText(compact.String(), maxSummaryRunes)
 	}
 
-	return truncateText(string(trimmed), maxSummaryBytes)
+	return truncateText(string(trimmed), maxSummaryRunes)
+}
+
+func parseNonNegativeInt32Flag(name string, value int) (int32, error) {
+	if value < 0 || value > math.MaxInt32 {
+		return 0, fmt.Errorf("--%s must be between 0 and %d", name, math.MaxInt32)
+	}
+
+	return int32(value), nil
 }
 
 func truncateText(s string, maxLen int) string {
-	if maxLen <= 0 || len(s) <= maxLen {
+	if maxLen <= 0 {
+		return s
+	}
+
+	runes := []rune(s)
+	if len(runes) <= maxLen {
 		return s
 	}
 
 	if maxLen <= 3 {
-		return s[:maxLen]
+		return string(runes[:maxLen])
 	}
 
-	return s[:maxLen-3] + "..."
+	return string(runes[:maxLen-3]) + "..."
 }

@@ -80,11 +80,19 @@ func validatePoolConfig(cfg *pgxpool.Config) error {
 
 // Close shuts down the connection pool.
 func (d *DB) Close() {
+	if d == nil || d.pool == nil {
+		return
+	}
+
 	d.pool.Close()
 }
 
 // Ping verifies connectivity to the database.
 func (d *DB) Ping(ctx context.Context) error {
+	if d == nil || d.pool == nil {
+		return errors.New("policydb: database pool is nil")
+	}
+
 	return d.pool.Ping(ctx)
 }
 

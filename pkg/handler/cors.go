@@ -7,8 +7,8 @@ import (
 
 const (
 	corsAllowMethods  = "GET, POST, OPTIONS"
-	corsAllowHeaders  = "Connect-Protocol-Version, Connect-Timeout-Ms, Content-Type, Authorization, Grpc-Timeout, X-Grpc-Web, X-User-Agent"
-	corsExposeHeaders = "Connect-Protocol-Version, Grpc-Status, Grpc-Message, Grpc-Status-Details-Bin, X-Request-Id"
+	corsAllowHeaders  = "Connect-Protocol-Version, Connect-Timeout-Ms, Connect-Content-Encoding, Connect-Accept-Encoding, Content-Type, Authorization, Grpc-Timeout, Grpc-Encoding, Grpc-Accept-Encoding, X-Grpc-Web, X-User-Agent"
+	corsExposeHeaders = "Connect-Protocol-Version, Connect-Content-Encoding, Connect-Accept-Encoding, Grpc-Status, Grpc-Message, Grpc-Status-Details-Bin, Grpc-Encoding, Grpc-Accept-Encoding, X-Request-Id"
 	corsMaxAge        = "7200"
 )
 

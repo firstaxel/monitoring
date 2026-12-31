@@ -141,13 +141,13 @@ func LoadStartupPolicy(path string) (*policy.Engine, error) {
 	return engine, nil
 }
 
-// NewAdapterRegistry constructs the connector adapter registry with filesystem,
-// REST, optional target PostgreSQL, and generic (fallback) adapters. The
+// NewAdapterRegistry constructs the connector adapter registry with REST,
+// filesystem, optional target PostgreSQL, and generic (fallback) adapters. The
 // returned cleanup function closes any target PostgreSQL connection pool.
 func NewAdapterRegistry(ctx context.Context, cfg policy.Config, targetDatabaseURL string) (*adapter.Registry, func(), error) {
 	adapters := []adapter.ConnectorAdapter{
-		adapter.NewFilesystem(cfg.Filesystem),
 		adapter.NewREST(cfg.RESTAdapters, nil),
+		adapter.NewFilesystem(cfg.Filesystem),
 	}
 
 	cleanup := func() {}

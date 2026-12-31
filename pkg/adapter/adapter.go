@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+
+	"github.com/firstaxel/monitoring/pkg/policy"
 )
 
 // ErrRollbackUnsupported is returned by adapters that do not support rolling
@@ -93,6 +95,57 @@ func (r *Registry) ByName(name string) (ConnectorAdapter, bool) {
 	}
 	a, ok := r.byName[name]
 	return a, ok
+}
+
+// ForPolicy builds a fresh Registry configured from cfg while reusing stateful
+// resources (such as the target PostgreSQL pool and REST HTTP client) and any
+// custom adapters registered on r. Precedence order is:
+//  1. REST (exact tool_name routes ahead of built-in filesystem tool names)
+//  2. Filesystem
+//  3. Target PostgreSQL (when registered on r)
+//  4. Any other custom registered adapters
+//  5. Generic fallback
+func (r *Registry) ForPolicy(cfg policy.Config) *Registry {
+	var (
+		existingREST *REST
+		existingPG   *Postgres
+		custom       []ConnectorAdapter
+	)
+
+	if r != nil {
+		for _, a := range r.adapters {
+			switch typed := a.(type) {
+			case *REST:
+				if existingREST == nil {
+					existingREST = typed
+				}
+			case *Postgres:
+				if existingPG == nil {
+					existingPG = typed
+				}
+			case *Filesystem, *Generic:
+				// Rebuilt below from cfg.
+			default:
+				switch a.Name() {
+				case restAdapterName, filesystemAdapterName, postgresAdapterName, genericAdapterName:
+					// Skip stale built-in adapter names.
+				default:
+					custom = append(custom, a)
+				}
+			}
+		}
+	}
+
+	adapters := make([]ConnectorAdapter, 0, 4+len(custom))
+	adapters = append(adapters, existingREST.WithRoutes(cfg.RESTAdapters))
+	adapters = append(adapters, NewFilesystem(cfg.Filesystem))
+	if existingPG != nil {
+		adapters = append(adapters, existingPG.WithConfig(cfg.Postgres))
+	}
+	adapters = append(adapters, custom...)
+	adapters = append(adapters, NewGeneric())
+
+	return NewRegistry(adapters...)
 }
 
 // List returns metadata for all registered adapters in registration order.

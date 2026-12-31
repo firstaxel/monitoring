@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"reflect"
 
 	"github.com/firstaxel/monitoring/pkg/respond"
 )
@@ -34,7 +35,7 @@ func Ready(pingers ...Pinger) http.HandlerFunc {
 		checked := 0
 
 		for _, p := range pingers {
-			if p == nil {
+			if isNilPinger(p) {
 				continue
 			}
 
@@ -58,5 +59,19 @@ func Ready(pingers ...Pinger) http.HandlerFunc {
 		respond.JSON(r.Context(), w, http.StatusOK, healthResponse{
 			Status: "ok",
 		})
+	}
+}
+
+func isNilPinger(p Pinger) bool {
+	if p == nil {
+		return true
+	}
+
+	v := reflect.ValueOf(p)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Map, reflect.Slice, reflect.Chan:
+		return v.IsNil()
+	default:
+		return false
 	}
 }

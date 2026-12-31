@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -113,6 +115,20 @@ func NewPostgres(ctx context.Context, targetDatabaseURL string, cfg policy.Postg
 		pool:         pool,
 		toolPatterns: slices.Clone(cfg.ToolPatterns),
 	}, nil
+}
+
+// WithConfig returns a lightweight copy of the Postgres adapter sharing the
+// same connection pool with updated tool patterns from cfg. Returns nil if p
+// is nil.
+func (p *Postgres) WithConfig(cfg policy.PostgresConfig) *Postgres {
+	if p == nil {
+		return nil
+	}
+
+	return &Postgres{
+		pool:         p.pool,
+		toolPatterns: slices.Clone(cfg.ToolPatterns),
+	}
 }
 
 // Close releases the underlying pgxpool resources. Calling Close on a nil
@@ -580,6 +596,7 @@ func introspectTable(ctx context.Context, tx pgx.Tx, schema, table string) (pgTa
 		 AND a.attnum = k.attnum
 		WHERE i.indrelid = $1
 		  AND i.indisprimary
+		  AND k.ord <= i.indnkeyatts
 		  AND a.attnum > 0
 		  AND NOT a.attisdropped
 		ORDER BY k.ord
@@ -1056,7 +1073,37 @@ func marshalPGPlan(plan pgInversePlan) (json.RawMessage, error) {
 }
 
 func extractPKsFromToolResult(toolResult json.RawMessage, primaryKeys []string, returningCols map[string]string) []map[string]string {
-	rows := extractResultRowObjects(toolResult)
+	trimmed := bytes.TrimSpace(toolResult)
+	if len(trimmed) == 0 {
+		return nil
+	}
+
+	val, err := decodeJSONValue(trimmed)
+	if err != nil {
+		return nil
+	}
+
+	rows := extractResultRowObjectsFromValue(val)
+	if out := extractPKsFromRows(rows, primaryKeys, returningCols); len(out) > 0 {
+		return out
+	}
+
+	// Fallback: if a single row-like object did not contain primary keys directly,
+	// check whether it wraps the actual row under "data" or "result".
+	if len(rows) == 1 {
+		for _, key := range []string{"data", "result"} {
+			if inner, ok := rows[0][key].(map[string]any); ok {
+				if out := extractPKsFromRows(rowsFromDecodedJSON(inner), primaryKeys, returningCols); len(out) > 0 {
+					return out
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+func extractPKsFromRows(rows []map[string]any, primaryKeys []string, returningCols map[string]string) []map[string]string {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -1092,53 +1139,41 @@ func extractPKsFromToolResult(toolResult json.RawMessage, primaryKeys []string, 
 	return out
 }
 
-func extractResultRowObjects(raw json.RawMessage) []map[string]any {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil
-	}
+func extractResultRowObjectsFromValue(val any) []map[string]any {
+	if obj, ok := val.(map[string]any); ok {
+		if structured, exists := obj["structuredContent"]; exists {
+			switch structured.(type) {
+			case map[string]any, []any:
+				if rows := rowsFromDecodedJSON(structured); len(rows) > 0 {
+					return rows
+				}
+			}
+		}
 
-	val, err := decodeJSONValue(trimmed)
-	if err != nil {
-		return nil
-	}
-
-	if rows := rowsFromDecodedJSON(val); len(rows) > 0 {
-		return rows
-	}
-
-	obj, ok := val.(map[string]any)
-	if !ok {
-		return nil
-	}
-
-	if structured, exists := obj["structuredContent"]; exists {
-		if rows := rowsFromDecodedJSON(structured); len(rows) > 0 {
-			return rows
+		if content, ok := obj["content"].([]any); ok {
+			var out []map[string]any
+			for _, item := range content {
+				part, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				text, ok := part["text"].(string)
+				if !ok || strings.TrimSpace(text) == "" {
+					continue
+				}
+				embedded, err := decodeJSONValue([]byte(text))
+				if err != nil {
+					continue
+				}
+				out = append(out, rowsFromDecodedJSON(embedded)...)
+			}
+			if len(out) > 0 {
+				return out
+			}
 		}
 	}
 
-	content, ok := obj["content"].([]any)
-	if !ok {
-		return nil
-	}
-	var out []map[string]any
-	for _, item := range content {
-		part, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		text, ok := part["text"].(string)
-		if !ok || strings.TrimSpace(text) == "" {
-			continue
-		}
-		embedded, err := decodeJSONValue([]byte(text))
-		if err != nil {
-			continue
-		}
-		out = append(out, rowsFromDecodedJSON(embedded)...)
-	}
-	return out
+	return rowsFromDecodedJSON(val)
 }
 
 func rowsFromDecodedJSON(val any) []map[string]any {
@@ -1161,26 +1196,45 @@ func rowsFromDecodedJSON(val any) []map[string]any {
 			}
 		}
 
-		for _, wrapperKey := range []string{"rows", "data", "result", "records"} {
-			if inner, exists := node[wrapperKey]; exists {
-				if rows := rowsFromDecodedJSON(inner); len(rows) > 0 {
+		for _, wrapperKey := range []string{"rows", "records", "data", "result"} {
+			inner, exists := node[wrapperKey]
+			if !exists {
+				continue
+			}
+
+			switch innerTyped := inner.(type) {
+			case []any:
+				if rows := rowsFromDecodedJSON(innerTyped); len(rows) > 0 {
 					return rows
+				}
+			case map[string]any:
+				if len(node) == 1 || hasRowWrapper(innerTyped) {
+					if rows := rowsFromDecodedJSON(innerTyped); len(rows) > 0 {
+						return rows
+					}
 				}
 			}
 		}
 
-		// Ignore MCP envelope objects at top level so callers fall through to content/structuredContent.
-		if _, hasContent := node["content"]; hasContent {
-			return nil
-		}
-		if _, hasStructured := node["structuredContent"]; hasStructured {
-			return nil
-		}
 		return []map[string]any{node}
 
 	default:
 		return nil
 	}
+}
+
+func hasRowWrapper(obj map[string]any) bool {
+	if _, hasCols := obj["columns"].([]any); hasCols {
+		if _, hasRows := obj["rows"].([]any); hasRows {
+			return true
+		}
+	}
+	for _, key := range []string{"rows", "records"} {
+		if _, ok := obj[key].([]any); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func rowsFromTabular(colsRaw, rowsRaw []any) []map[string]any {
@@ -2354,21 +2408,78 @@ func scanEscapeString(s string, openQuote int) (string, int, bool) {
 			if i+1 >= len(s) {
 				return "", 0, false
 			}
-			switch s[i+1] {
-			case 'n':
+			next := s[i+1]
+			switch {
+			case next == 'n':
 				b.WriteByte('\n')
-			case 'r':
+				i += 2
+			case next == 'r':
 				b.WriteByte('\r')
-			case 't':
+				i += 2
+			case next == 't':
 				b.WriteByte('\t')
-			case 'b':
+				i += 2
+			case next == 'b':
 				b.WriteByte('\b')
-			case 'f':
+				i += 2
+			case next == 'f':
 				b.WriteByte('\f')
+				i += 2
+			case next == 'x':
+				val, consumed, ok := parseHexDigits(s, i+2, 1, 2)
+				if !ok {
+					return "", 0, false
+				}
+				b.WriteByte(byte(val))
+				i += 2 + consumed
+			case next == 'u':
+				val, _, ok := parseHexDigits(s, i+2, 4, 4)
+				if !ok {
+					return "", 0, false
+				}
+				r := rune(val)
+				i += 6
+				if utf16.IsSurrogate(r) {
+					if r >= 0xD800 && r <= 0xDBFF && i+6 <= len(s) && s[i] == '\\' && s[i+1] == 'u' {
+						lowVal, _, lowOK := parseHexDigits(s, i+2, 4, 4)
+						if lowOK && lowVal >= 0xDC00 && lowVal <= 0xDFFF {
+							r = utf16.DecodeRune(r, rune(lowVal))
+							i += 6
+						} else {
+							return "", 0, false
+						}
+					} else {
+						return "", 0, false
+					}
+				}
+				b.WriteRune(r)
+			case next == 'U':
+				val, _, ok := parseHexDigits(s, i+2, 8, 8)
+				if !ok {
+					return "", 0, false
+				}
+				r := rune(val)
+				if !utf8.ValidRune(r) {
+					return "", 0, false
+				}
+				b.WriteRune(r)
+				i += 10
+			case next >= '0' && next <= '7':
+				val := 0
+				consumed := 0
+				for j := i + 1; j < len(s) && consumed < 3 && s[j] >= '0' && s[j] <= '7'; j++ {
+					val = val*8 + int(s[j]-'0')
+					consumed++
+				}
+				if val > 0xFF {
+					return "", 0, false
+				}
+				b.WriteByte(byte(val))
+				i += 1 + consumed
 			default:
-				b.WriteByte(s[i+1])
+				b.WriteByte(next)
+				i += 2
 			}
-			i += 2
 		case '\'':
 			if i+1 < len(s) && s[i+1] == '\'' {
 				b.WriteByte('\'')
@@ -2382,6 +2493,38 @@ func scanEscapeString(s string, openQuote int) (string, int, bool) {
 		}
 	}
 	return "", 0, false
+}
+
+func parseHexDigits(s string, start, minDigits, maxDigits int) (uint32, int, bool) {
+	var (
+		val      uint32
+		consumed int
+	)
+	for j := start; j < len(s) && consumed < maxDigits; j++ {
+		d, ok := hexDigitValue(s[j])
+		if !ok {
+			break
+		}
+		val = (val << 4) | d
+		consumed++
+	}
+	if consumed < minDigits {
+		return 0, 0, false
+	}
+	return val, consumed, true
+}
+
+func hexDigitValue(b byte) (uint32, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return uint32(b - '0'), true
+	case b >= 'a' && b <= 'f':
+		return uint32(b-'a') + 10, true
+	case b >= 'A' && b <= 'F':
+		return uint32(b-'A') + 10, true
+	default:
+		return 0, false
+	}
 }
 
 func scanQuotedLiteral(s string, start int, quote byte) (string, int, bool) {

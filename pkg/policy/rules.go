@@ -35,7 +35,7 @@ var builtinRules = []Rule{
 
 // Classify evaluates toolName and its JSON arguments in deterministic order:
 //  1. User-configured rules (first matching pattern wins)
-//  2. SQL verb inspection when args contains a string "sql" or "query" field
+//  2. SQL verb inspection when args contains a string "sql", "query", or "statement" field
 //  3. Built-in default patterns
 //  4. Fail-closed DefaultClassification
 func (e *Engine) Classify(toolName string, args json.RawMessage) Decision {
@@ -54,7 +54,7 @@ func (e *Engine) Classify(toolName string, args json.RawMessage) Decision {
 		}
 	}
 
-	// 2. SQL verb inspection when args carries a "sql" or "query" string.
+	// 2. SQL verb inspection when args carries a "sql", "query", or "statement" string.
 	if sqlText, ok := extractSQL(args); ok {
 		return classifySQL(sqlText)
 	}
@@ -82,8 +82,8 @@ func (e *Engine) Classify(toolName string, args json.RawMessage) Decision {
 	}
 }
 
-// extractSQL looks for a non-empty string "sql" or "query" field in a JSON
-// object payload.
+// extractSQL looks for a non-empty string "sql", "query", or "statement" field
+// in a JSON object payload.
 func extractSQL(args json.RawMessage) (string, bool) {
 	if len(args) == 0 {
 		return "", false
@@ -94,7 +94,7 @@ func extractSQL(args json.RawMessage) (string, bool) {
 		return "", false
 	}
 
-	for _, key := range []string{"sql", "query"} {
+	for _, key := range []string{"sql", "query", "statement"} {
 		if raw, exists := obj[key]; exists {
 			if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
 				return s, true

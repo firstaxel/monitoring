@@ -16,11 +16,32 @@ import (
 )
 
 const (
-	defaultListRunsLimit = 50
-	maxListRunsLimit     = 200
-	watchRunBufferSize   = 64
-	defaultClientName    = "unknown"
+	defaultListRunsLimit    = 50
+	maxListRunsLimit        = 200
+	watchRunBufferSize      = 64
+	defaultClientName       = "unknown"
+	runEventsChannel        = "monitoring_run_events"
+	notifyEventTimeout      = 2 * time.Second
+	listenReconnectDelay    = time.Second
+	remoteEventFetchTimeout = 5 * time.Second
+	runEventKindAction      = "action"
+	runEventKindRun         = "run"
 )
+
+// runEventNotifier is an optional interface implemented by *journaldb.DB for
+// cross-process WatchRun event propagation over PostgreSQL LISTEN/NOTIFY.
+type runEventNotifier interface {
+	Notify(ctx context.Context, channel, payload string) error
+	Listen(ctx context.Context, channel string, onPayload func(string)) error
+}
+
+type runEventNotification struct {
+	SourceID string `json:"source_id"`
+	RunID    string `json:"run_id"`
+	TenantID string `json:"tenant_id,omitempty"`
+	Kind     string `json:"kind"`
+	ActionID string `json:"action_id,omitempty"`
+}
 
 // JournalRepository defines the journal_db data access methods required by
 // JournalService. *journaldb.DB satisfies this interface.
@@ -92,20 +113,38 @@ type RunEvent struct {
 // live WatchRun subscriptions, and journal queries backed exclusively by
 // journal_db.
 type JournalService struct {
-	repo     JournalRepository
-	policies PolicyProvider
-	adapters *adapter.Registry
+	repo       JournalRepository
+	policies   PolicyProvider
+	adapters   *adapter.Registry
+	notifier   runEventNotifier
+	instanceID string
 
-	subMu       sync.RWMutex
-	subscribers map[string]map[chan RunEvent]struct{}
+	subMu          sync.RWMutex
+	subscribers    map[string]map[chan RunEvent]struct{}
+	totalSubs      int
+	listenerCancel context.CancelFunc
 }
 
 // NewJournalService creates a JournalService backed by repo, policies, and adapters.
 func NewJournalService(repo JournalRepository, policies PolicyProvider, adapters *adapter.Registry) *JournalService {
+	var notifier runEventNotifier
+	if n, ok := repo.(runEventNotifier); ok {
+		notifier = n
+	}
+
+	var instanceID string
+	if id, err := newUUID(); err == nil {
+		instanceID = formatUUID(id)
+	} else {
+		instanceID = fmt.Sprintf("inst-%d", time.Now().UnixNano())
+	}
+
 	return &JournalService{
 		repo:        repo,
 		policies:    policies,
 		adapters:    adapters,
+		notifier:    notifier,
+		instanceID:  instanceID,
 		subscribers: make(map[string]map[chan RunEvent]struct{}),
 	}
 }
@@ -140,7 +179,7 @@ func (s *JournalService) StartRun(ctx context.Context, req StartRunRequest) (Run
 	}
 
 	run := runFromRow(row)
-	s.publishRun(run)
+	s.publishRun(ctx, run)
 
 	slog.InfoContext(ctx, "run started",
 		slog.String("run_id", run.ID),
@@ -164,6 +203,43 @@ func (s *JournalService) CompleteRun(ctx context.Context, tenantID, runID string
 	if err != nil {
 		return Run{}, err
 	}
+
+	canonicalRunID := formatUUID(rid)
+
+	unlock, locked, err := s.repo.TryAdvisoryLock(ctx, rollbackLockKey(rid))
+	if err != nil {
+		return Run{}, fmt.Errorf("acquire run completion lock: %w", err)
+	}
+
+	if !locked {
+		current, getErr := s.repo.GetRun(ctx, journalsqlc.GetRunParams{
+			ID:       rid,
+			TenantID: tid,
+		})
+		if getErr != nil {
+			if db.IsNotFound(getErr) {
+				return Run{}, notFoundError("run not found")
+			}
+
+			return Run{}, fmt.Errorf("get run while rollback in progress: %w", getErr)
+		}
+
+		slog.InfoContext(ctx, "skipping run completion while rollback is in progress",
+			slog.String("run_id", canonicalRunID),
+			slog.String("tenant_id", formatUUID(tid)),
+		)
+
+		return s.hydrateRun(ctx, current), nil
+	}
+
+	defer func() {
+		if unlockErr := unlock(); unlockErr != nil {
+			slog.WarnContext(ctx, "failed to release run completion advisory lock",
+				slog.String("run_id", canonicalRunID),
+				slog.Any("error", unlockErr),
+			)
+		}
+	}()
 
 	current, err := s.repo.GetRun(ctx, journalsqlc.GetRunParams{
 		ID:       rid,
@@ -195,7 +271,7 @@ func (s *JournalService) CompleteRun(ctx context.Context, tenantID, runID string
 	}
 
 	run := s.hydrateRun(ctx, updated)
-	s.publishRun(run)
+	s.publishRun(ctx, run)
 
 	slog.InfoContext(ctx, "run completed",
 		slog.String("run_id", run.ID),
@@ -393,6 +469,12 @@ func (s *JournalService) SubscribeRun(ctx context.Context, tenantID, runID strin
 		s.subscribers[canonicalRunID] = subs
 	}
 	subs[ch] = struct{}{}
+	s.totalSubs++
+	if s.totalSubs == 1 && s.notifier != nil && s.listenerCancel == nil {
+		listenCtx, cancel := context.WithCancel(context.Background())
+		s.listenerCancel = cancel
+		go s.runNotificationListener(listenCtx)
+	}
 	s.subMu.Unlock()
 
 	var once sync.Once
@@ -401,10 +483,17 @@ func (s *JournalService) SubscribeRun(ctx context.Context, tenantID, runID strin
 		once.Do(func() {
 			s.subMu.Lock()
 			if currentSubs, exists := s.subscribers[canonicalRunID]; exists {
-				delete(currentSubs, ch)
+				if _, subPresent := currentSubs[ch]; subPresent {
+					delete(currentSubs, ch)
+					s.totalSubs--
+				}
 				if len(currentSubs) == 0 {
 					delete(s.subscribers, canonicalRunID)
 				}
+			}
+			if s.totalSubs <= 0 && s.listenerCancel != nil {
+				s.listenerCancel()
+				s.listenerCancel = nil
 			}
 			close(ch)
 			s.subMu.Unlock()
@@ -421,21 +510,35 @@ func (s *JournalService) SubscribeRun(ctx context.Context, tenantID, runID strin
 	return ch, unsubscribe, nil
 }
 
-func (s *JournalService) publishAction(action Action) {
-	s.publish(action.RunID, RunEvent{
+func (s *JournalService) publishAction(ctx context.Context, action Action) {
+	s.publishLocal(action.RunID, RunEvent{
 		Action:     new(action),
 		OccurredAt: time.Now().UTC(),
 	})
-}
 
-func (s *JournalService) publishRun(run Run) {
-	s.publish(run.ID, RunEvent{
-		Run:        new(run),
-		OccurredAt: time.Now().UTC(),
+	s.notifyRemote(ctx, runEventNotification{
+		SourceID: s.instanceID,
+		RunID:    action.RunID,
+		Kind:     runEventKindAction,
+		ActionID: action.ID,
 	})
 }
 
-func (s *JournalService) publish(runID string, ev RunEvent) {
+func (s *JournalService) publishRun(ctx context.Context, run Run) {
+	s.publishLocal(run.ID, RunEvent{
+		Run:        new(run),
+		OccurredAt: time.Now().UTC(),
+	})
+
+	s.notifyRemote(ctx, runEventNotification{
+		SourceID: s.instanceID,
+		RunID:    run.ID,
+		TenantID: run.TenantID,
+		Kind:     runEventKindRun,
+	})
+}
+
+func (s *JournalService) publishLocal(runID string, ev RunEvent) {
 	s.subMu.RLock()
 	defer s.subMu.RUnlock()
 
@@ -444,6 +547,147 @@ func (s *JournalService) publish(runID string, ev RunEvent) {
 		case ch <- ev:
 		default:
 		}
+	}
+}
+
+func (s *JournalService) hasSubscribers(runID string) bool {
+	s.subMu.RLock()
+	defer s.subMu.RUnlock()
+
+	return len(s.subscribers[runID]) > 0
+}
+
+func (s *JournalService) notifyRemote(ctx context.Context, notif runEventNotification) {
+	if s.notifier == nil {
+		return
+	}
+
+	payload, err := json.Marshal(notif)
+	if err != nil {
+		slog.WarnContext(ctx, "failed to marshal run event notification",
+			slog.String("run_id", notif.RunID),
+			slog.String("kind", notif.Kind),
+			slog.Any("error", err),
+		)
+
+		return
+	}
+
+	notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), notifyEventTimeout)
+	defer cancel()
+
+	if err := s.notifier.Notify(notifyCtx, runEventsChannel, string(payload)); err != nil {
+		slog.WarnContext(notifyCtx, "failed to publish cross-process run event notification",
+			slog.String("run_id", notif.RunID),
+			slog.String("kind", notif.Kind),
+			slog.Any("error", err),
+		)
+	}
+}
+
+func (s *JournalService) runNotificationListener(ctx context.Context) {
+	for {
+		err := s.notifier.Listen(ctx, runEventsChannel, func(payload string) {
+			s.handleRemoteNotification(ctx, payload)
+		})
+		if ctx.Err() != nil {
+			return
+		}
+
+		slog.WarnContext(ctx, "journal event listener disconnected; reconnecting",
+			slog.String("channel", runEventsChannel),
+			slog.Any("error", err),
+		)
+
+		timer := time.NewTimer(listenReconnectDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (s *JournalService) handleRemoteNotification(ctx context.Context, payload string) {
+	var notif runEventNotification
+	if err := json.Unmarshal([]byte(payload), &notif); err != nil {
+		slog.WarnContext(ctx, "ignoring malformed run event notification",
+			slog.Any("error", err),
+		)
+
+		return
+	}
+
+	if notif.SourceID == "" || notif.SourceID == s.instanceID {
+		return
+	}
+
+	if !s.hasSubscribers(notif.RunID) {
+		return
+	}
+
+	rid, err := parseUUID("run_id", notif.RunID)
+	if err != nil {
+		return
+	}
+
+	fetchCtx, cancel := context.WithTimeout(ctx, remoteEventFetchTimeout)
+	defer cancel()
+
+	switch notif.Kind {
+	case runEventKindAction:
+		if strings.TrimSpace(notif.ActionID) == "" {
+			return
+		}
+
+		actions, listErr := s.repo.ListActionsByRun(fetchCtx, rid)
+		if listErr != nil {
+			slog.WarnContext(fetchCtx, "failed to load action for remote run event",
+				slog.String("run_id", notif.RunID),
+				slog.String("action_id", notif.ActionID),
+				slog.Any("error", listErr),
+			)
+
+			return
+		}
+
+		for _, row := range actions {
+			if formatUUID(row.ID) == notif.ActionID {
+				act := actionFromRow(row)
+				s.publishLocal(notif.RunID, RunEvent{
+					Action:     new(act),
+					OccurredAt: time.Now().UTC(),
+				})
+
+				return
+			}
+		}
+
+	case runEventKindRun:
+		tid, tidErr := parseUUID("tenant_id", notif.TenantID)
+		if tidErr != nil {
+			return
+		}
+
+		row, getErr := s.repo.GetRun(fetchCtx, journalsqlc.GetRunParams{
+			ID:       rid,
+			TenantID: tid,
+		})
+		if getErr != nil {
+			slog.WarnContext(fetchCtx, "failed to load run for remote run event",
+				slog.String("run_id", notif.RunID),
+				slog.Any("error", getErr),
+			)
+
+			return
+		}
+
+		run := s.hydrateRun(fetchCtx, row)
+		s.publishLocal(notif.RunID, RunEvent{
+			Run:        new(run),
+			OccurredAt: time.Now().UTC(),
+		})
 	}
 }
 

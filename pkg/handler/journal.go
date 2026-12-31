@@ -122,9 +122,17 @@ func (h *JournalHandler) WatchRun(
 	for {
 		select {
 		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return toConnectError(ctx, ctx.Err())
+			}
+
 			return nil
 		case ev, ok := <-events:
 			if !ok {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return toConnectError(ctx, ctx.Err())
+				}
+
 				return nil
 			}
 
@@ -138,7 +146,11 @@ func (h *JournalHandler) WatchRun(
 				continue
 			}
 
-			if ctx.Err() != nil || errors.Is(sendErr, context.Canceled) {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(sendErr, context.DeadlineExceeded) {
+				return toConnectError(ctx, context.DeadlineExceeded)
+			}
+
+			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(sendErr, context.Canceled) {
 				return nil
 			}
 
