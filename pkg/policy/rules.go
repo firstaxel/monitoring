@@ -142,11 +142,24 @@ func classifySQL(sqlText string) Decision {
 
 	verb := leadingSQLVerb(stripped)
 	switch verb {
-	case "SELECT", "SHOW", "EXPLAIN", "DESCRIBE":
+	case "SELECT", "SHOW", "DESCRIBE":
 		return Decision{
 			Classification: ReadOnly,
 			Reason:         fmt.Sprintf("SQL %s statement is read-only", verb),
 			MatchedRule:    "sql:" + verb,
+		}
+	case "EXPLAIN":
+		if explainHasAnalyze(stripped[len(verb):]) {
+			return Decision{
+				Classification: Irreversible,
+				Reason:         "SQL EXPLAIN ANALYZE executes the underlying statement and is irreversible",
+				MatchedRule:    "sql:EXPLAIN_ANALYZE",
+			}
+		}
+		return Decision{
+			Classification: ReadOnly,
+			Reason:         "SQL EXPLAIN statement is read-only",
+			MatchedRule:    "sql:EXPLAIN",
 		}
 	case "INSERT", "UPDATE", "DELETE":
 		return Decision{
@@ -169,8 +182,115 @@ func classifySQL(sqlText string) Decision {
 	}
 }
 
+// explainHasAnalyze reports whether the options following an EXPLAIN keyword
+// include ANALYZE or ANALYSE (either bare or inside parenthesized options).
+// It fails closed (returning true) on unterminated comments, quotes, or parens.
+func explainHasAnalyze(rest string) bool {
+	s := rest
+	for {
+		var ok bool
+		s, ok = stripLeadingCommentsAndSpace(s)
+		if !ok {
+			return true
+		}
+		if s == "" {
+			return false
+		}
+
+		if s[0] == '(' {
+			hasAnalyze, next, ok := scanExplainOptionList(s)
+			if !ok || hasAnalyze {
+				return true
+			}
+			s = next
+			continue
+		}
+
+		token := leadingSQLVerb(s)
+		if token == "" {
+			return false
+		}
+		switch token {
+		case "ANALYZE", "ANALYSE":
+			return true
+		case "VERBOSE":
+			s = s[len(token):]
+			continue
+		default:
+			return false
+		}
+	}
+}
+
+// scanExplainOptionList scans a parenthesized EXPLAIN (...) option list
+// starting at s[0] == '(', returning whether ANALYZE/ANALYSE appears as an
+// unquoted keyword token, the remaining slice after ')', and whether syntax
+// was well-formed.
+func scanExplainOptionList(s string) (hasAnalyze bool, rest string, ok bool) {
+	depth := 1
+	i := 1
+	for i < len(s) && depth > 0 {
+		switch {
+		case isASCIIWhitespace(s[i]):
+			i++
+		case i+1 < len(s) && s[i] == '-' && s[i+1] == '-':
+			i += 2
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+		case i+1 < len(s) && s[i] == '/' && s[i+1] == '*':
+			next, valid := skipBlockComment(s, i)
+			if !valid {
+				return false, "", false
+			}
+			i = next
+		case isEscapeStringStart(s, i):
+			next, valid := skipEscapeQuoted(s, i+1)
+			if !valid {
+				return false, "", false
+			}
+			i = next
+		case s[i] == '\'':
+			next, valid := skipQuoted(s, i, '\'')
+			if !valid {
+				return false, "", false
+			}
+			i = next
+		case s[i] == '"':
+			next, valid := skipQuoted(s, i, '"')
+			if !valid {
+				return false, "", false
+			}
+			i = next
+		case s[i] == '(':
+			depth++
+			i++
+		case s[i] == ')':
+			depth--
+			i++
+		case isASCIIIdentStart(s[i]):
+			j := i + 1
+			for j < len(s) && isSQLIdentCont(s[j]) {
+				j++
+			}
+			word := strings.ToUpper(s[i:j])
+			if word == "ANALYZE" || word == "ANALYSE" {
+				hasAnalyze = true
+			}
+			i = j
+		default:
+			i++
+		}
+	}
+	if depth != 0 {
+		return false, "", false
+	}
+	return hasAnalyze, s[i:], true
+}
+
 // stripLeadingCommentsAndSpace removes leading whitespace, -- line comments,
-// and /* ... */ block comments. It returns ok=false on an unclosed block comment.
+// and nested /* ... */ block comments. It returns ok=false on an unclosed
+// block comment.
 func stripLeadingCommentsAndSpace(s string) (string, bool) {
 	i := 0
 	for i < len(s) {
@@ -183,11 +303,11 @@ func stripLeadingCommentsAndSpace(s string) (string, bool) {
 				i++
 			}
 		case i+1 < len(s) && s[i] == '/' && s[i+1] == '*':
-			end := strings.Index(s[i+2:], "*/")
-			if end < 0 {
+			next, ok := skipBlockComment(s, i)
+			if !ok {
 				return "", false
 			}
-			i += 2 + end + 2
+			i = next
 		default:
 			return s[i:], true
 		}
@@ -202,6 +322,12 @@ func hasMultiStatement(s string) (multi bool, valid bool) {
 	i := 0
 	for i < len(s) {
 		switch {
+		case isEscapeStringStart(s, i):
+			next, ok := skipEscapeQuoted(s, i+1)
+			if !ok {
+				return false, false
+			}
+			i = next
 		case s[i] == '\'':
 			next, ok := skipQuoted(s, i, '\'')
 			if !ok {
@@ -230,11 +356,11 @@ func hasMultiStatement(s string) (multi bool, valid bool) {
 				i++
 			}
 		case i+1 < len(s) && s[i] == '/' && s[i+1] == '*':
-			end := strings.Index(s[i+2:], "*/")
-			if end < 0 {
+			next, ok := skipBlockComment(s, i)
+			if !ok {
 				return false, false
 			}
-			i += 2 + end + 2
+			i = next
 		case s[i] == ';':
 			rest, ok := stripLeadingCommentsAndSpace(s[i+1:])
 			if !ok {
@@ -251,8 +377,69 @@ func hasMultiStatement(s string) (multi bool, valid bool) {
 	return false, true
 }
 
+// skipBlockComment advances past a SQL block comment starting at start
+// (where s[start:start+2] == "/*"), tracking PostgreSQL nested /* ... */
+// depth. It returns ok=false if the block comment is unterminated.
+func skipBlockComment(s string, start int) (int, bool) {
+	depth := 1
+	i := start + 2
+	for i < len(s) && depth > 0 {
+		switch {
+		case i+1 < len(s) && s[i] == '/' && s[i+1] == '*':
+			depth++
+			i += 2
+		case i+1 < len(s) && s[i] == '*' && s[i+1] == '/':
+			depth--
+			i += 2
+		default:
+			i++
+		}
+	}
+	if depth != 0 {
+		return 0, false
+	}
+	return i, true
+}
+
+// isEscapeStringStart reports whether s[i:] begins a PostgreSQL E'...' or
+// e'...' escape string literal (not preceded by an identifier character).
+func isEscapeStringStart(s string, i int) bool {
+	if i+1 >= len(s) || (s[i] != 'E' && s[i] != 'e') || s[i+1] != '\'' {
+		return false
+	}
+	if i > 0 && isSQLIdentCont(s[i-1]) {
+		return false
+	}
+	return true
+}
+
+// skipEscapeQuoted advances past a PostgreSQL E'...' escape string literal
+// whose opening single quote is at start, handling both backslash and doubled
+// single-quote escapes. It returns ok=false if unterminated.
+func skipEscapeQuoted(s string, start int) (int, bool) {
+	i := start + 1
+	for i < len(s) {
+		switch s[i] {
+		case '\\':
+			if i+1 >= len(s) {
+				return 0, false
+			}
+			i += 2
+		case '\'':
+			if i+1 < len(s) && s[i+1] == '\'' {
+				i += 2
+				continue
+			}
+			return i + 1, true
+		default:
+			i++
+		}
+	}
+	return 0, false
+}
+
 // skipQuoted advances past a single- or double-quoted SQL literal starting at
-// start, handling doubled quote escapes (” or "").
+// start, handling doubled-quote escapes.
 func skipQuoted(s string, start int, quote byte) (int, bool) {
 	i := start + 1
 	for i < len(s) {
@@ -268,13 +455,20 @@ func skipQuoted(s string, start int, quote byte) (int, bool) {
 	return 0, false
 }
 
-// parseDollarQuoteTag parses a PostgreSQL dollar-quote delimiter ($tag$) at
-// the start of s.
+// parseDollarQuoteTag parses a PostgreSQL dollar-quote delimiter ($$ or $tag$)
+// at the start of s. Per PostgreSQL lexical rules, a non-empty tag must begin
+// with an identifier-start character (not a digit, distinguishing $1 params).
 func parseDollarQuoteTag(s string) (string, bool) {
 	if len(s) < 2 || s[0] != '$' {
 		return "", false
 	}
-	for i := 1; i < len(s); i++ {
+	if s[1] == '$' {
+		return "$$", true
+	}
+	if !isASCIIIdentStart(s[1]) {
+		return "", false
+	}
+	for i := 2; i < len(s); i++ {
 		c := s[i]
 		if c == '$' {
 			return s[:i+1], true
@@ -286,10 +480,13 @@ func parseDollarQuoteTag(s string) (string, bool) {
 	return "", false
 }
 
-// leadingSQLVerb extracts and uppercases the leading ASCII word of s.
+// leadingSQLVerb extracts and uppercases the leading SQL identifier token of s.
 func leadingSQLVerb(s string) string {
-	i := 0
-	for i < len(s) && isASCIIAlpha(s[i]) {
+	if len(s) == 0 || !isASCIIIdentStart(s[0]) {
+		return ""
+	}
+	i := 1
+	for i < len(s) && isSQLIdentCont(s[i]) {
 		i++
 	}
 	return strings.ToUpper(s[:i])
@@ -303,6 +500,14 @@ func isASCIIAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
+func isASCIIIdentStart(b byte) bool {
+	return isASCIIAlpha(b) || b == '_'
+}
+
 func isASCIIIdentChar(b byte) bool {
-	return isASCIIAlpha(b) || (b >= '0' && b <= '9') || b == '_'
+	return isASCIIIdentStart(b) || (b >= '0' && b <= '9')
+}
+
+func isSQLIdentCont(b byte) bool {
+	return isASCIIIdentChar(b) || b == '$'
 }
