@@ -119,6 +119,13 @@ func (d *DB) Notify(ctx context.Context, channel, payload string) error {
 // and invokes onPayload for each incoming notification until ctx is canceled
 // or a connection error occurs.
 func (d *DB) Listen(ctx context.Context, channel string, onPayload func(string)) error {
+	return d.ListenReady(ctx, channel, nil, onPayload)
+}
+
+// ListenReady behaves like Listen and invokes onReady (when non-nil) once
+// PostgreSQL has acknowledged the LISTEN command and the connection is ready
+// to receive notifications.
+func (d *DB) ListenReady(ctx context.Context, channel string, onReady func(), onPayload func(string)) error {
 	if d == nil || d.pool == nil {
 		return errors.New("journaldb: database pool is nil")
 	}
@@ -138,6 +145,10 @@ func (d *DB) Listen(ctx context.Context, channel string, onPayload func(string))
 		conn.Release()
 
 		return fmt.Errorf("listen %q: %w", ch, err)
+	}
+
+	if onReady != nil {
+		onReady()
 	}
 
 	defer func() {

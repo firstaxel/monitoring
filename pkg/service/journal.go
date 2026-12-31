@@ -35,6 +35,10 @@ type runEventNotifier interface {
 	Listen(ctx context.Context, channel string, onPayload func(string)) error
 }
 
+type runEventReadyNotifier interface {
+	ListenReady(ctx context.Context, channel string, onReady func(), onPayload func(string)) error
+}
+
 type runEventNotification struct {
 	SourceID string `json:"source_id"`
 	RunID    string `json:"run_id"`
@@ -123,6 +127,7 @@ type JournalService struct {
 	subscribers    map[string]map[chan RunEvent]struct{}
 	totalSubs      int
 	listenerCancel context.CancelFunc
+	listenerReady  chan struct{}
 }
 
 // NewJournalService creates a JournalService backed by repo, policies, and adapters.
@@ -462,6 +467,8 @@ func (s *JournalService) SubscribeRun(ctx context.Context, tenantID, runID strin
 	canonicalRunID := formatUUID(rid)
 	ch := make(chan RunEvent, watchRunBufferSize)
 
+	var readyCh <-chan struct{}
+
 	s.subMu.Lock()
 	subs, ok := s.subscribers[canonicalRunID]
 	if !ok {
@@ -472,9 +479,12 @@ func (s *JournalService) SubscribeRun(ctx context.Context, tenantID, runID strin
 	s.totalSubs++
 	if s.totalSubs == 1 && s.notifier != nil && s.listenerCancel == nil {
 		listenCtx, cancel := context.WithCancel(context.Background())
+		chReady := make(chan struct{})
 		s.listenerCancel = cancel
-		go s.runNotificationListener(listenCtx)
+		s.listenerReady = chReady
+		go s.runNotificationListener(listenCtx, chReady)
 	}
+	readyCh = s.listenerReady
 	s.subMu.Unlock()
 
 	var once sync.Once
@@ -494,6 +504,7 @@ func (s *JournalService) SubscribeRun(ctx context.Context, tenantID, runID strin
 			if s.totalSubs <= 0 && s.listenerCancel != nil {
 				s.listenerCancel()
 				s.listenerCancel = nil
+				s.listenerReady = nil
 			}
 			close(ch)
 			s.subMu.Unlock()
@@ -505,6 +516,16 @@ func (s *JournalService) SubscribeRun(ctx context.Context, tenantID, runID strin
 	unsubscribe := func() {
 		stopAfterFunc()
 		removeSub()
+	}
+
+	if readyCh != nil {
+		select {
+		case <-readyCh:
+		case <-ctx.Done():
+			unsubscribe()
+
+			return nil, nil, ctx.Err()
+		}
 	}
 
 	return ch, unsubscribe, nil
@@ -585,11 +606,30 @@ func (s *JournalService) notifyRemote(ctx context.Context, notif runEventNotific
 	}
 }
 
-func (s *JournalService) runNotificationListener(ctx context.Context) {
+func (s *JournalService) runNotificationListener(ctx context.Context, readyCh chan struct{}) {
+	var readyOnce sync.Once
+	markReady := func() {
+		if readyCh != nil {
+			readyOnce.Do(func() {
+				close(readyCh)
+			})
+		}
+	}
+	defer markReady()
+
 	for {
-		err := s.notifier.Listen(ctx, runEventsChannel, func(payload string) {
-			s.handleRemoteNotification(ctx, payload)
-		})
+		var err error
+		if rn, ok := s.notifier.(runEventReadyNotifier); ok {
+			err = rn.ListenReady(ctx, runEventsChannel, markReady, func(payload string) {
+				s.handleRemoteNotification(ctx, payload)
+			})
+		} else {
+			markReady()
+			err = s.notifier.Listen(ctx, runEventsChannel, func(payload string) {
+				s.handleRemoteNotification(ctx, payload)
+			})
+		}
+		markReady()
 		if ctx.Err() != nil {
 			return
 		}

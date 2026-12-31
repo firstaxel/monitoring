@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"time"
 
 	"connectrpc.com/connect"
 
@@ -112,12 +113,36 @@ func (h *JournalHandler) WatchRun(
 	stream *connect.ServerStream[journalv1.WatchRunResponse],
 ) error {
 	tenantID := resolveTenantID(req.Msg.TenantId, h.defaultTenantID)
+	runID := req.Msg.GetRunId()
 
-	events, unsubscribe, err := h.svc.SubscribeRun(ctx, tenantID, req.Msg.GetRunId())
+	events, unsubscribe, err := h.svc.SubscribeRun(ctx, tenantID, runID)
 	if err != nil {
 		return toConnectError(ctx, err)
 	}
 	defer unsubscribe()
+
+	// Emit the current run snapshot immediately after subscribing so HTTP
+	// response headers flush right away and Connect/gRPC clients do not block
+	// waiting for the first live mutation event.
+	initialRun, err := h.svc.GetRun(ctx, tenantID, runID)
+	if err != nil {
+		return toConnectError(ctx, err)
+	}
+
+	if sendErr := stream.Send(watchRunEventToProto(service.RunEvent{
+		Run:        &initialRun,
+		OccurredAt: time.Now().UTC(),
+	})); sendErr != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(sendErr, context.DeadlineExceeded) {
+			return toConnectError(ctx, context.DeadlineExceeded)
+		}
+
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(sendErr, context.Canceled) {
+			return nil
+		}
+
+		return toConnectError(ctx, sendErr)
+	}
 
 	for {
 		select {
