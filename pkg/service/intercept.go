@@ -111,7 +111,13 @@ func (s *JournalService) InterceptCall(ctx context.Context, req InterceptRequest
 	}
 
 	decision := engine.Classify(toolName, args)
-	matchedAdapter := s.resolveAdapter(toolName, args)
+
+	activeAdapters := s.adapters
+	if s.policies != nil || activeAdapters == nil {
+		activeAdapters = s.adapters.ForPolicy(engine.Config())
+	}
+
+	matchedAdapter := resolveAdapter(activeAdapters, toolName, args)
 	adapterName := matchedAdapter.Name()
 
 	switch decision.Classification {
@@ -148,7 +154,7 @@ func (s *JournalService) interceptIrreversible(
 		return InterceptResult{}, err
 	}
 
-	s.publishAction(action)
+	s.publishAction(ctx, action)
 
 	slog.InfoContext(ctx, "blocked irreversible tool call",
 		slog.String("run_id", action.RunID),
@@ -210,7 +216,7 @@ func (s *JournalService) interceptReadOnly(
 		return InterceptResult{}, err
 	}
 
-	s.publishAction(action)
+	s.publishAction(saveCtx, action)
 
 	reason := ""
 	if forwardErr != nil {
@@ -240,6 +246,10 @@ func (s *JournalService) interceptReversible(
 	adapterName := matchedAdapter.Name()
 	canonicalRunID := formatUUID(runID)
 
+	if !dryRun && forwardFn == nil {
+		return InterceptResult{}, validationError("forward function is required")
+	}
+
 	beforeState, err := matchedAdapter.CaptureBeforeState(ctx, toolName, args)
 	if err != nil {
 		reason := fmt.Sprintf("capture before-state failed: %v", err)
@@ -257,7 +267,7 @@ func (s *JournalService) interceptReversible(
 			return InterceptResult{}, persistErr
 		}
 
-		s.publishAction(action)
+		s.publishAction(ctx, action)
 
 		slog.WarnContext(ctx, "blocked reversible action after before-state failure",
 			slog.String("run_id", canonicalRunID),
@@ -291,7 +301,7 @@ func (s *JournalService) interceptReversible(
 			return InterceptResult{}, persistErr
 		}
 
-		s.publishAction(action)
+		s.publishAction(ctx, action)
 
 		return InterceptResult{
 			Action:         action,
@@ -300,10 +310,6 @@ func (s *JournalService) interceptReversible(
 			DryRun:         true,
 			Reason:         dryRunReason,
 		}, nil
-	}
-
-	if forwardFn == nil {
-		return InterceptResult{}, validationError("forward function is required")
 	}
 
 	toolResult, forwardErr := forwardFn(ctx)
@@ -326,7 +332,7 @@ func (s *JournalService) interceptReversible(
 			return InterceptResult{}, persistErr
 		}
 
-		s.publishAction(action)
+		s.publishAction(saveCtx, action)
 
 		return InterceptResult{
 			Action:         action,
@@ -377,7 +383,7 @@ func (s *JournalService) interceptReversible(
 		return InterceptResult{}, err
 	}
 
-	s.publishAction(action)
+	s.publishAction(saveCtx, action)
 
 	return InterceptResult{
 		Action:         action,
@@ -404,9 +410,9 @@ func (s *JournalService) resolvePolicyEngine(ctx context.Context, tenantID strin
 	return engine, nil
 }
 
-func (s *JournalService) resolveAdapter(toolName string, args json.RawMessage) adapter.ConnectorAdapter {
-	if s.adapters != nil {
-		if matched := s.adapters.Match(toolName, args); matched != nil {
+func resolveAdapter(reg *adapter.Registry, toolName string, args json.RawMessage) adapter.ConnectorAdapter {
+	if reg != nil {
+		if matched := reg.Match(toolName, args); matched != nil {
 			return matched
 		}
 	}

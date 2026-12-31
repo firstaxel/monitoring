@@ -75,6 +75,16 @@ func (s *JournalService) rollback(ctx context.Context, tenantID, runID string, t
 
 	canonicalRunID := formatUUID(rid)
 
+	rollbackAdapters := s.adapters
+	if s.policies != nil {
+		engine, policyErr := s.resolvePolicyEngine(ctx, tenantID)
+		if policyErr != nil {
+			return RollbackResult{}, policyErr
+		}
+
+		rollbackAdapters = s.adapters.ForPolicy(engine.Config())
+	}
+
 	unlock, locked, err := s.repo.TryAdvisoryLock(ctx, rollbackLockKey(rid))
 	if err != nil {
 		return RollbackResult{}, fmt.Errorf("acquire rollback lock: %w", err)
@@ -117,7 +127,7 @@ func (s *JournalService) rollback(ctx context.Context, tenantID, runID string, t
 					Status:   RunStatusPartialRollback,
 					TenantID: tid,
 				}); updateErr == nil {
-					s.publishRun(s.hydrateRun(saveCtx, updatedRunRow))
+					s.publishRun(saveCtx, s.hydrateRun(saveCtx, updatedRunRow))
 				} else {
 					slog.WarnContext(saveCtx, "failed to mark canceled rollback run as partial",
 						slog.String("run_id", canonicalRunID),
@@ -149,8 +159,8 @@ func (s *JournalService) rollback(ctx context.Context, tenantID, runID string, t
 			connAdapter adapter.ConnectorAdapter
 			ok          bool
 		)
-		if s.adapters != nil {
-			connAdapter, ok = s.adapters.ByName(candidate.AdapterName)
+		if rollbackAdapters != nil {
+			connAdapter, ok = rollbackAdapters.ByName(candidate.AdapterName)
 		}
 		if !ok || connAdapter == nil {
 			errMsg := fmt.Sprintf("adapter %q is not registered", candidate.AdapterName)
@@ -179,7 +189,7 @@ func (s *JournalService) rollback(ctx context.Context, tenantID, runID string, t
 			Status:      RollbackStepRolledBack,
 		})
 
-		s.publishAction(actionFromRow(updatedActionRow))
+		s.publishAction(saveCtx, actionFromRow(updatedActionRow))
 	}
 
 	saveCtx, cancel := persistContext(ctx)
@@ -187,7 +197,9 @@ func (s *JournalService) rollback(ctx context.Context, tenantID, runID string, t
 
 	finalStatus := RunStatusRolledBack
 
-	if targetSeq != nil {
+	if result.SkippedCount > 0 {
+		finalStatus = RunStatusPartialRollback
+	} else if targetSeq != nil {
 		remaining, remErr := s.repo.ListRollbackCandidates(saveCtx, rid)
 		if remErr != nil {
 			return RollbackResult{}, fmt.Errorf("list remaining rollback candidates: %w", remErr)
@@ -208,7 +220,7 @@ func (s *JournalService) rollback(ctx context.Context, tenantID, runID string, t
 	}
 
 	result.RunStatus = updatedRunRow.Status
-	s.publishRun(s.hydrateRun(saveCtx, updatedRunRow))
+	s.publishRun(saveCtx, s.hydrateRun(saveCtx, updatedRunRow))
 
 	slog.InfoContext(ctx, "rollback completed",
 		slog.String("run_id", canonicalRunID),
@@ -271,8 +283,8 @@ func (s *JournalService) recordRollbackFailure(
 		return RollbackResult{}, fmt.Errorf("update run status to partial rollback: %w", err)
 	}
 
-	s.publishAction(actionFromRow(failedActionRow))
-	s.publishRun(s.hydrateRun(saveCtx, updatedRunRow))
+	s.publishAction(saveCtx, actionFromRow(failedActionRow))
+	s.publishRun(saveCtx, s.hydrateRun(saveCtx, updatedRunRow))
 
 	slog.WarnContext(ctx, "rollback halted on action failure",
 		slog.String("run_id", result.RunID),

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -174,6 +175,10 @@ func CanonicalID(raw json.RawMessage) (string, bool) {
 		}
 
 		if f, err := num.Float64(); err == nil {
+			if !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f && f >= math.MinInt64 && f < math.MaxInt64 {
+				return "n:" + strconv.FormatInt(int64(f), 10), true
+			}
+
 			return "f:" + strconv.FormatFloat(f, 'g', -1, 64), true
 		}
 

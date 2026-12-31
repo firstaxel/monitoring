@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -80,12 +81,90 @@ func validatePoolConfig(cfg *pgxpool.Config) error {
 
 // Close shuts down the connection pool.
 func (d *DB) Close() {
+	if d == nil || d.pool == nil {
+		return
+	}
+
 	d.pool.Close()
 }
 
 // Ping verifies connectivity to the database.
 func (d *DB) Ping(ctx context.Context) error {
+	if d == nil || d.pool == nil {
+		return errors.New("journaldb: database pool is nil")
+	}
+
 	return d.pool.Ping(ctx)
+}
+
+// Notify publishes payload on the given PostgreSQL LISTEN/NOTIFY channel.
+func (d *DB) Notify(ctx context.Context, channel, payload string) error {
+	if d == nil || d.pool == nil {
+		return errors.New("journaldb: database pool is nil")
+	}
+
+	ch := strings.TrimSpace(channel)
+	if ch == "" {
+		return errors.New("journaldb: notify channel must not be empty")
+	}
+
+	if _, err := d.pool.Exec(ctx, "SELECT pg_notify($1, $2)", ch, payload); err != nil {
+		return fmt.Errorf("pg_notify %q: %w", ch, err)
+	}
+
+	return nil
+}
+
+// Listen acquires a dedicated connection, subscribes to channel via LISTEN,
+// and invokes onPayload for each incoming notification until ctx is canceled
+// or a connection error occurs.
+func (d *DB) Listen(ctx context.Context, channel string, onPayload func(string)) error {
+	if d == nil || d.pool == nil {
+		return errors.New("journaldb: database pool is nil")
+	}
+
+	ch := strings.TrimSpace(channel)
+	if ch == "" {
+		return errors.New("journaldb: listen channel must not be empty")
+	}
+
+	conn, err := d.pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire listen connection: %w", err)
+	}
+
+	ident := pgx.Identifier{ch}.Sanitize()
+	if _, err := conn.Exec(ctx, "LISTEN "+ident); err != nil {
+		conn.Release()
+
+		return fmt.Errorf("listen %q: %w", ch, err)
+	}
+
+	defer func() {
+		unlistenCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cancel()
+
+		if _, unlistenErr := conn.Exec(unlistenCtx, "UNLISTEN "+ident); unlistenErr != nil {
+			_ = conn.Conn().Close(unlistenCtx)
+		}
+
+		conn.Release()
+	}()
+
+	for {
+		notification, waitErr := conn.Conn().WaitForNotification(ctx)
+		if waitErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+
+			return fmt.Errorf("wait for notification on %q: %w", ch, waitErr)
+		}
+
+		if onPayload != nil && notification != nil {
+			onPayload(notification.Payload)
+		}
+	}
 }
 
 // TryAdvisoryLock attempts to take the session-level Postgres advisory lock

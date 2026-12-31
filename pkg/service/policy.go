@@ -267,11 +267,11 @@ func (s *PolicyService) TestPolicy(ctx context.Context, req TestPolicyRequest) (
 
 	decision := engine.Classify(toolName, args)
 
-	matchedAdapter := ""
-	if s.adapters != nil {
-		if a := s.adapters.Match(toolName, args); a != nil {
-			matchedAdapter = a.Name()
-		}
+	reg := s.adapters.ForPolicy(engine.Config())
+
+	matchedAdapter := adapter.NewGeneric().Name()
+	if a := reg.Match(toolName, args); a != nil {
+		matchedAdapter = a.Name()
 	}
 
 	return TestPolicyResult{

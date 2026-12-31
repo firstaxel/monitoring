@@ -98,8 +98,9 @@ type proxySession struct {
 	pendingMu sync.Mutex
 	pending   map[string]chan []byte
 
-	runMu sync.Mutex
-	runID string
+	runMu             sync.Mutex
+	runID             string
+	sniffedClientName string
 
 	downstreamClosed chan struct{}
 	inFlightWG       sync.WaitGroup
@@ -223,7 +224,23 @@ loop:
 	}
 
 	// Wait for the downstream stdout reader to finish draining before cmd.Wait.
-	<-sess.downstreamClosed
+	// Bound the wait after cancellation so a detached grandchild holding stdout
+	// open cannot hang Proxy.Run indefinitely.
+	if ctx.Err() != nil {
+		timer := time.NewTimer(cmdWaitDelay)
+		select {
+		case <-sess.downstreamClosed:
+			timer.Stop()
+		case <-timer.C:
+			_ = downStdout.Close()
+			select {
+			case <-sess.downstreamClosed:
+			case <-time.After(time.Second):
+			}
+		}
+	} else {
+		<-sess.downstreamClosed
+	}
 
 	waitErr := cmd.Wait()
 	sess.completeRun(ctx)
@@ -508,13 +525,17 @@ func (s *proxySession) ensureRun(ctx context.Context, sniffedClientName string) 
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
 
+	if trimmed := strings.TrimSpace(sniffedClientName); trimmed != "" {
+		s.sniffedClientName = trimmed
+	}
+
 	if s.runID != "" {
 		return s.runID, nil
 	}
 
 	clientName := strings.TrimSpace(s.cfg.ClientName)
 	if clientName == "" {
-		clientName = strings.TrimSpace(sniffedClientName)
+		clientName = s.sniffedClientName
 	}
 
 	run, err := s.interceptor.StartRun(ctx, service.StartRunRequest{

@@ -153,12 +153,14 @@ func hasInversePlan(raw []byte) bool {
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
-// persistContext returns ctx when still active, or a fresh bounded context
-// detached from cancellation so audit/state updates for already-executed work
-// can still complete.
+// persistContext returns ctx when still active with enough remaining deadline,
+// or a fresh bounded context detached from cancellation so audit/state updates
+// for already-executed work can still complete.
 func persistContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx.Err() == nil {
-		return ctx, func() {}
+		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) >= persistCleanupTimeout {
+			return ctx, func() {}
+		}
 	}
 
 	return context.WithTimeout(context.WithoutCancel(ctx), persistCleanupTimeout)

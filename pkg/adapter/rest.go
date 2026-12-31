@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,6 +26,7 @@ const (
 	defaultAuthHeader    = "Authorization"
 	maxRESTResponseBytes = int64(10 << 20) // 10 MiB
 	maxErrorBodySnippet  = 256
+	maxRetryAfterSeconds = int64(math.MaxInt64 / time.Second)
 )
 
 // REST is a connector adapter that snapshots HTTP/REST resources via GET and
@@ -108,6 +110,17 @@ func NewREST(routes []policy.RESTAdapterConfig, client *http.Client) *REST {
 		routes: slices.Clone(routes),
 		client: client,
 	}
+}
+
+// WithRoutes returns a REST adapter sharing r's HTTP client (or a default
+// client when r is nil) with updated route mappings.
+func (r *REST) WithRoutes(routes []policy.RESTAdapterConfig) *REST {
+	var client *http.Client
+	if r != nil {
+		client = r.client
+	}
+
+	return NewREST(routes, client)
 }
 
 // Name returns the adapter identifier.
@@ -359,6 +372,9 @@ func (r *REST) BuildInversePlan(toolName string, args json.RawMessage, beforeSta
 // the configured environment variable at execution time and retrying only
 // transient 429/5xx failures.
 func (r *REST) ExecuteRollback(ctx context.Context, inversePlan json.RawMessage) error {
+	if r == nil {
+		return errors.New("rest adapter: adapter is nil")
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -439,6 +455,10 @@ func (r *REST) doRequest(
 	body []byte,
 	allowNotFound bool,
 ) (restResponse, error) {
+	if r == nil {
+		return restResponse{}, errors.New("rest adapter: adapter is nil")
+	}
+
 	client := r.client
 	if client == nil {
 		client = &http.Client{Timeout: defaultRESTTimeout}
@@ -534,6 +554,9 @@ func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
 		if secs < 0 {
 			return 0, true
 		}
+		if secs > maxRetryAfterSeconds {
+			return time.Duration(math.MaxInt64), true
+		}
 		return time.Duration(secs) * time.Second, true
 	}
 
@@ -624,7 +647,7 @@ func renderPathTemplate(tmpl string, args map[string]any) (string, error) {
 				return "", fmt.Errorf("rest adapter: path_template %q has unclosed '{'", tmpl)
 			}
 			key := tmpl[i+1 : i+1+end]
-			if key == "" || strings.ContainsRune(key, '{') {
+			if strings.TrimSpace(key) == "" || strings.ContainsRune(key, '{') {
 				return "", fmt.Errorf("rest adapter: path_template %q has invalid placeholder", tmpl)
 			}
 
@@ -902,8 +925,9 @@ func marshalRESTPlan(plan restInversePlan) (json.RawMessage, error) {
 
 func truncateBodySnippet(body []byte) string {
 	trimmed := strings.TrimSpace(string(body))
-	if len(trimmed) <= maxErrorBodySnippet {
+	runes := []rune(trimmed)
+	if len(runes) <= maxErrorBodySnippet {
 		return trimmed
 	}
-	return trimmed[:maxErrorBodySnippet] + "..."
+	return string(runes[:maxErrorBodySnippet]) + "..."
 }

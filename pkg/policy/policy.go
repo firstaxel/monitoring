@@ -247,7 +247,7 @@ func validatePathTemplate(tmpl string) error {
 	}
 
 	inPlaceholder := false
-	placeholderLen := 0
+	placeholderStart := 0
 	for i := range len(tmpl) {
 		switch tmpl[i] {
 		case '{':
@@ -255,19 +255,16 @@ func validatePathTemplate(tmpl string) error {
 				return fmt.Errorf("path_template %q contains nested '{'", tmpl)
 			}
 			inPlaceholder = true
-			placeholderLen = 0
+			placeholderStart = i + 1
 		case '}':
 			if !inPlaceholder {
 				return fmt.Errorf("path_template %q contains unmatched '}'", tmpl)
 			}
-			if placeholderLen == 0 {
-				return fmt.Errorf("path_template %q contains empty placeholder '{}'", tmpl)
+			placeholder := tmpl[placeholderStart:i]
+			if strings.TrimSpace(placeholder) == "" {
+				return fmt.Errorf("path_template %q contains empty placeholder '{%s}'", tmpl, placeholder)
 			}
 			inPlaceholder = false
-		default:
-			if inPlaceholder {
-				placeholderLen++
-			}
 		}
 	}
 	if inPlaceholder {
