@@ -56,7 +56,7 @@ type Config struct {
 	PolicyDatabaseURL  string        `env:"POLICY_DATABASE_URL"`
 	JournalDatabaseURL string        `env:"JOURNAL_DATABASE_URL"`
 	DefaultTenantID    string        `env:"DEFAULT_TENANT_ID,default=00000000-0000-0000-0000-000000000000"`
-	CORSAllowedOrigins string        `env:"CORS_ALLOWED_ORIGINS,default=http://localhost:3000,http://localhost:5173"`
+	CORSAllowedOrigins string        `env:"CORS_ALLOWED_ORIGINS"`
 	TargetDatabaseURL  string        `env:"TARGET_DATABASE_URL"`
 	PolicyFile         string        `env:"POLICY_FILE"`
 	Port               string        `env:"PORT,default=8080"`
@@ -82,6 +82,10 @@ func (c *Config) journalDatabaseURL() string {
 }
 
 func (c *Config) corsAllowedOrigins() []string {
+	if strings.TrimSpace(c.CORSAllowedOrigins) == "" {
+		return []string{"http://localhost:3000", "http://localhost:5173"}
+	}
+
 	var origins []string
 
 	for part := range strings.SplitSeq(c.CORSAllowedOrigins, ",") {
