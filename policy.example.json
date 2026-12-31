@@ -1,0 +1,88 @@
+{
+  "default_classification": "IRREVERSIBLE",
+  "rules": [
+    {
+      "pattern": "get_*",
+      "classification": "READ_ONLY",
+      "reason": "read-only lookup"
+    },
+    {
+      "pattern": "list_*",
+      "classification": "READ_ONLY",
+      "reason": "read-only listing"
+    },
+    {
+      "pattern": "read_*",
+      "classification": "READ_ONLY",
+      "reason": "read-only file or resource access"
+    },
+    {
+      "pattern": "write_file",
+      "classification": "REVERSIBLE",
+      "reason": "file contents are snapshotted before write"
+    },
+    {
+      "pattern": "edit_file",
+      "classification": "REVERSIBLE",
+      "reason": "file contents are snapshotted before edit"
+    },
+    {
+      "pattern": "delete_file",
+      "classification": "REVERSIBLE",
+      "reason": "file contents are snapshotted before delete"
+    },
+    {
+      "pattern": "move_file",
+      "classification": "REVERSIBLE",
+      "reason": "source and destination paths are snapshotted before move"
+    },
+    {
+      "pattern": "update_ticket",
+      "classification": "REVERSIBLE",
+      "reason": "previous ticket state is fetched via REST adapter"
+    },
+    {
+      "pattern": "send_email",
+      "classification": "IRREVERSIBLE",
+      "reason": "external email delivery cannot be undone"
+    },
+    {
+      "pattern": "drop_*",
+      "classification": "IRREVERSIBLE",
+      "reason": "destructive schema drops are blocked"
+    }
+  ],
+  "filesystem": {
+    "enabled": true,
+    "allowed_roots": [
+      "./workspace"
+    ],
+    "max_snapshot_bytes": 10485760,
+    "tool_patterns": [
+      "write_file",
+      "edit_file",
+      "delete_file",
+      "move_file",
+      "read_file"
+    ]
+  },
+  "postgres": {
+    "tool_patterns": [
+      "query",
+      "execute_sql",
+      "pg_*"
+    ]
+  },
+  "rest_adapters": [
+    {
+      "tool_name": "update_ticket",
+      "base_url": "https://api.example.com",
+      "auth_header": "Authorization",
+      "auth_env": "EXAMPLE_API_TOKEN",
+      "method": "PATCH",
+      "path_template": "/v1/tickets/{id}",
+      "id_field": "id",
+      "response_id_path": "data.id"
+    }
+  ]
+}
