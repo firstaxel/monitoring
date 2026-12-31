@@ -467,7 +467,11 @@ func resolvePathWithSymlinks(p string, depth int) (string, error) {
 				return "", readErr
 			}
 			if !filepath.IsAbs(linkTarget) {
-				linkTarget = filepath.Join(filepath.Dir(cur), linkTarget)
+				resolvedParent, parentErr := filepath.EvalSymlinks(filepath.Dir(cur))
+				if parentErr != nil {
+					return "", parentErr
+				}
+				linkTarget = filepath.Join(resolvedParent, linkTarget)
 			}
 			resolvedLink, resolveErr := resolvePathWithSymlinks(linkTarget, depth+1)
 			if resolveErr != nil {
@@ -528,7 +532,24 @@ func extractTargets(toolName string, args json.RawMessage) (fsTargets, error) {
 
 func isMoveToolName(toolName string) bool {
 	lower := strings.ToLower(strings.TrimSpace(toolName))
-	return lower == "move_file" || strings.Contains(lower, "move") || strings.Contains(lower, "rename")
+	if lower == "move_file" {
+		return true
+	}
+	for token := range strings.FieldsFuncSeq(lower, isToolNameSeparator) {
+		if token == "move" || token == "rename" {
+			return true
+		}
+	}
+	return false
+}
+
+func isToolNameSeparator(r rune) bool {
+	switch r {
+	case '_', '-', '.', '/', ':':
+		return true
+	default:
+		return false
+	}
 }
 
 func extractSinglePath(obj map[string]any) (string, bool) {
