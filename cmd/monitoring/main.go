@@ -1,4 +1,4 @@
-// Package main is the entry point for the monitoring application.
+// Package main is the entry point for the HTTP/Connect-Go monitoring API server.
 package main
 
 import (
@@ -10,13 +10,16 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"runtime/debug"
 	"syscall"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/firstaxel/monitoring/pkg/db"
+	"github.com/firstaxel/monitoring/gen/journal/v1/journalv1connect"
+	"github.com/firstaxel/monitoring/gen/policy/v1/policyv1connect"
+	"github.com/firstaxel/monitoring/pkg/bootstrap"
+	journaldb "github.com/firstaxel/monitoring/pkg/db/journal"
+	policydb "github.com/firstaxel/monitoring/pkg/db/policy"
 	"github.com/firstaxel/monitoring/pkg/env"
 	"github.com/firstaxel/monitoring/pkg/handler"
 	"github.com/firstaxel/monitoring/pkg/log"
@@ -33,21 +36,13 @@ const (
 	defaultIdleTimeout = 60 * time.Second
 )
 
-// Config holds the environment configuration for this process.
-type Config struct {
-	LogLevel        slog.Level    `env:"LOG_LEVEL,default=info"`
-	LogFormat       log.Format    `env:"LOG_FORMAT,default=auto"`
-	DatabaseURL     string        `env:"DATABASE_URL,required"`
-	Port            string        `env:"PORT,default=8080"`
-	ReadTimeout     time.Duration `env:"READ_TIMEOUT,default=10s"`
-	WriteTimeout    time.Duration `env:"WRITE_TIMEOUT,default=10s"`
-	ShutdownTimeout time.Duration `env:"SHUTDOWN_TIMEOUT,default=10s"`
-}
-
-// app holds the dependencies shared by the process's workloads.
+// app holds the dependencies shared by the HTTP/Connect-Go server.
 type app struct {
-	config   *Config
-	database *db.DB
+	config     *bootstrap.Config
+	policyDB   *policydb.DB
+	journalDB  *journaldb.DB
+	policySvc  *service.PolicyService
+	journalSvc *service.JournalService
 }
 
 func main() {
@@ -57,9 +52,8 @@ func main() {
 	}
 }
 
-// run loads configuration, opens shared dependencies, and runs the HTTP
-// server until it fails or the process receives an interrupt or termination
-// signal. A second signal during shutdown terminates the process immediately.
+// run starts the HTTP/Connect-Go server with signal-aware cancellation.
+// A second signal during shutdown terminates the process immediately.
 func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -67,64 +61,64 @@ func run() error {
 	// Once shutdown begins, a second signal terminates the process.
 	context.AfterFunc(ctx, stop)
 
-	config, err := env.New[Config]()
+	config, err := env.New[bootstrap.Config]()
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
 
 	log.Configure(config.LogLevel, config.LogFormat)
-	logBuildInfo(ctx)
+	bootstrap.LogBuildInfo(ctx)
 
-	app := &app{
-		config: config,
-	}
-
-	database, err := db.New(ctx, config.DatabaseURL)
+	policyDB, journalDB, err := bootstrap.ConnectDualDBs(ctx, config)
 	if err != nil {
-		return fmt.Errorf("connect database: %w", err)
+		return err
 	}
-	defer database.Close()
+	defer policyDB.Close()
+	defer journalDB.Close()
 
-	app.database = database
+	startupEngine, err := bootstrap.LoadStartupPolicy(config.PolicyFile)
+	if err != nil {
+		return err
+	}
 
-	return app.serve(ctx)
+	registry, closeAdapters, err := bootstrap.NewAdapterRegistry(ctx, startupEngine.Config(), config.TargetDatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer closeAdapters()
+
+	policySvc := service.NewPolicyService(policyDB, startupEngine, registry)
+	journalSvc := service.NewJournalService(journalDB, policySvc, registry)
+
+	a := &app{
+		config:     config,
+		policyDB:   policyDB,
+		journalDB:  journalDB,
+		policySvc:  policySvc,
+		journalSvc: journalSvc,
+	}
+
+	return a.serve(ctx)
 }
 
-// logBuildInfo logs embedded toolchain and VCS metadata at debug level.
-func logBuildInfo(ctx context.Context) {
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		return
-	}
-
-	attrs := []slog.Attr{
-		slog.String("go_version", info.GoVersion),
-	}
-
-	for _, setting := range info.Settings {
-		switch setting.Key {
-		case "vcs.revision":
-			attrs = append(attrs, slog.String("revision", setting.Value))
-		case "vcs.modified":
-			attrs = append(attrs, slog.String("modified", setting.Value))
-		}
-	}
-
-	slog.LogAttrs(ctx, slog.LevelDebug, "build info", attrs...)
-}
-
-// serve runs the HTTP server until ctx is canceled, then shuts it down
-// within the configured timeout. A listener or shutdown failure is returned
-// even when it happens during cancellation.
+// serve runs the HTTP/Connect-Go server (with h2c for HTTP/2 gRPC + HTTP/1.1
+// Connect-Web) until ctx is canceled, then shuts it down within the configured
+// timeout. A listener or shutdown failure is returned even when it happens
+// during cancellation.
 func (a *app) serve(ctx context.Context) error {
 	readHeaderTimeout := defaultReadHeaderTimeout
 	if a.config.ReadTimeout > 0 && a.config.ReadTimeout < readHeaderTimeout {
 		readHeaderTimeout = a.config.ReadTimeout
 	}
 
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+
 	server := &http.Server{
 		Addr:              net.JoinHostPort("", a.config.Port),
 		Handler:           a.routes(),
+		Protocols:         protocols,
 		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       a.config.ReadTimeout,
 		WriteTimeout:      a.config.WriteTimeout,
@@ -168,23 +162,47 @@ func (a *app) serve(ctx context.Context) error {
 
 // routes builds the HTTP handler tree. Middleware order matters: the
 // request ID is assigned first so the logger and panic recovery can use it,
-// and recovery runs inside the logger so recovered panics are logged as 500s.
+// recovery runs inside the logger so recovered panics are logged as 500s,
+// and CORS runs inside recovery so preflight responses are logged and tracked.
 func (a *app) routes() http.Handler {
 	router := chi.NewRouter()
 	router.Use(middleware.RequestID)
 	router.Use(middleware.Logger)
 	router.Use(middleware.Recover)
+	router.Use(handler.CORS(a.config.CORSAllowedOriginsList()))
 
 	router.Get("/livez", handler.Live)
-	router.Get("/readyz", handler.Ready(a.database))
+	router.Get("/readyz", handler.Ready(a.policyDB, a.journalDB))
 
-	example := handler.New(service.New(a.database))
+	policyPath, policyHTTPHandler := policyv1connect.NewPolicyServiceHandler(
+		handler.NewPolicyHandler(a.policySvc, a.config.DefaultTenantID),
+	)
+	router.Mount(policyPath, policyHTTPHandler)
 
-	router.Route("/api", func(r chi.Router) {
-		r.Get("/example", example.GetExample)
-	})
+	journalPath, journalHTTPHandler := journalv1connect.NewRunServiceHandler(
+		handler.NewJournalHandler(a.journalSvc, a.config.DefaultTenantID),
+	)
+	router.Mount(journalPath, clearStreamWriteDeadline(journalHTTPHandler))
 
 	return router
+}
+
+// clearStreamWriteDeadline clears the server's HTTP WriteTimeout on long-lived
+// server-streaming RPCs so streams remain open until completion or client disconnect.
+func clearStreamWriteDeadline(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == journalv1connect.RunServiceWatchRunProcedure {
+			rc := http.NewResponseController(w)
+			if err := rc.SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				slog.WarnContext(r.Context(), "failed to clear write deadline for streaming rpc",
+					slog.String("path", r.URL.Path),
+					slog.Any("error", err),
+				)
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
 
 // shutdownServer stops the server gracefully, forcing open connections

@@ -1,0 +1,143 @@
+syntax = "proto3";
+
+package journal.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// Run represents a monitored agent execution session.
+message Run {
+  string id = 1;
+  string tenant_id = 2;
+  string client_name = 3;
+  string target_command = 4;
+  bool dry_run = 5;
+  string status = 6;
+  google.protobuf.Timestamp created_at = 7;
+  int64 total_actions = 8;
+  int64 reversible_actions = 9;
+  int64 blocked_actions = 10;
+  int64 rolled_back_actions = 11;
+}
+
+// Action represents a single intercepted tool call within a run.
+message Action {
+  string id = 1;
+  string run_id = 2;
+  int32 seq_num = 3;
+  string tool_name = 4;
+  string adapter_name = 5;
+  string classification = 6;
+  string arguments_json = 7;
+  optional string before_state_json = 8;
+  optional string after_state_json = 9;
+  optional string inverse_plan_json = 10;
+  string status = 11;
+  optional string error_message = 12;
+  google.protobuf.Timestamp created_at = 13;
+  google.protobuf.Timestamp rolled_back_at = 14;
+}
+
+message ListRunsRequest {
+  optional string tenant_id = 1;
+  int32 limit = 2;
+  int32 offset = 3;
+}
+
+message ListRunsResponse {
+  repeated Run runs = 1;
+}
+
+message GetRunRequest {
+  optional string tenant_id = 1;
+  string run_id = 2;
+}
+
+message GetRunResponse {
+  Run run = 1;
+}
+
+message ListActionsRequest {
+  optional string tenant_id = 1;
+  string run_id = 2;
+}
+
+message ListActionsResponse {
+  repeated Action actions = 1;
+}
+
+message WatchRunRequest {
+  optional string tenant_id = 1;
+  string run_id = 2;
+}
+
+message WatchRunResponse {
+  oneof event {
+    Action action = 1;
+    Run run = 2;
+  }
+  google.protobuf.Timestamp occurred_at = 3;
+}
+
+message RollbackStepResult {
+  string action_id = 1;
+  int32 seq_num = 2;
+  string tool_name = 3;
+  string adapter_name = 4;
+  string status = 5;
+  optional string error_message = 6;
+}
+
+message RollbackRunRequest {
+  optional string tenant_id = 1;
+  string run_id = 2;
+}
+
+message RollbackToSeqRequest {
+  optional string tenant_id = 1;
+  string run_id = 2;
+  int32 target_seq_num = 3;
+}
+
+message RollbackResponse {
+  string run_id = 1;
+  string run_status = 2;
+  int32 rolled_back_count = 3;
+  int32 skipped_count = 4;
+  repeated RollbackStepResult steps = 5;
+  optional string error_message = 6;
+}
+
+message GetDashboardStatsRequest {
+  optional string tenant_id = 1;
+}
+
+message GetDashboardStatsResponse {
+  int64 active_runs = 1;
+  int64 blocked_actions = 2;
+  int64 reversible_writes = 3;
+  int64 rolled_back_actions = 4;
+}
+
+message AdapterInfo {
+  string name = 1;
+  bool active = 2;
+  string description = 3;
+}
+
+message ListAdaptersRequest {}
+
+message ListAdaptersResponse {
+  repeated AdapterInfo adapters = 1;
+}
+
+// RunService provides run inspection, live streaming, rollback, and overview metrics.
+service RunService {
+  rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
+  rpc GetRun(GetRunRequest) returns (GetRunResponse);
+  rpc ListActions(ListActionsRequest) returns (ListActionsResponse);
+  rpc WatchRun(WatchRunRequest) returns (stream WatchRunResponse);
+  rpc RollbackRun(RollbackRunRequest) returns (RollbackResponse);
+  rpc RollbackToSeq(RollbackToSeqRequest) returns (RollbackResponse);
+  rpc GetDashboardStats(GetDashboardStatsRequest) returns (GetDashboardStatsResponse);
+  rpc ListAdapters(ListAdaptersRequest) returns (ListAdaptersResponse);
+}

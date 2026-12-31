@@ -10,6 +10,8 @@ type responseWriter struct {
 	wrote  bool
 }
 
+var _ http.Flusher = (*responseWriter)(nil)
+
 // WriteHeader delegates, then records the first final status code. An
 // informational 1xx code does not start the response, and a code that
 // net/http rejects by panicking is never recorded, so panic recovery can
@@ -41,6 +43,17 @@ func (w *responseWriter) Status() int {
 	}
 
 	return w.status
+}
+
+// Flush records an implicit 200 status if headers were not yet written and
+// flushes the underlying ResponseWriter via http.ResponseController.
+func (w *responseWriter) Flush() {
+	if !w.wrote {
+		w.status = http.StatusOK
+		w.wrote = true
+	}
+
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 // Unwrap returns the underlying ResponseWriter, allowing

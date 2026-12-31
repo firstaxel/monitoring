@@ -1,0 +1,2 @@
+CREATE DATABASE policy_db;
+CREATE DATABASE journal_db;

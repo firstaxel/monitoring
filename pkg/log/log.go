@@ -66,13 +66,23 @@ func init() {
 	format := FormatAuto
 	_ = format.UnmarshalText([]byte(os.Getenv("LOG_FORMAT")))
 
-	install(format)
+	install(os.Stdout, format)
 }
 
 // Configure sets the minimum level and output format of the default logger.
 func Configure(l slog.Level, format Format) {
+	ConfigureWriter(os.Stdout, l, format)
+}
+
+// ConfigureWriter sets the output file, minimum level, and format of the
+// default logger. Passing os.Stderr keeps stdout clean for stdio protocols.
+func ConfigureWriter(w *os.File, l slog.Level, format Format) {
+	if w == nil {
+		w = os.Stdout
+	}
+
 	level.Set(l)
-	install(format)
+	install(w, format)
 }
 
 // SetLevel changes the minimum level of the default logger.
@@ -80,9 +90,9 @@ func SetLevel(l slog.Level) {
 	level.Set(l)
 }
 
-func install(format Format) {
+func install(w *os.File, format Format) {
 	slog.SetDefault(slog.New(&ContextHandler{
-		Handler: newHandler(os.Stdout, format),
+		Handler: newHandler(w, format),
 	}))
 }
 

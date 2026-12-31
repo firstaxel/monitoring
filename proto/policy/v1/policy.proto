@@ -1,0 +1,73 @@
+syntax = "proto3";
+
+package policy.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// Policy represents the active policy configuration for a tenant.
+message Policy {
+  string tenant_id = 1;
+  string config_json = 2;
+  int32 version = 3;
+  google.protobuf.Timestamp updated_at = 4;
+  bool is_default = 5;
+}
+
+// PolicyVersion represents a historical policy snapshot for auditing and revert.
+message PolicyVersion {
+  string id = 1;
+  string tenant_id = 2;
+  int32 version = 3;
+  string config_json = 4;
+  optional string change_note = 5;
+  google.protobuf.Timestamp created_at = 6;
+}
+
+message GetPolicyRequest {
+  optional string tenant_id = 1;
+}
+
+message GetPolicyResponse {
+  Policy policy = 1;
+}
+
+message UpdatePolicyRequest {
+  optional string tenant_id = 1;
+  string config_json = 2;
+  optional string change_note = 3;
+}
+
+message UpdatePolicyResponse {
+  Policy policy = 1;
+}
+
+message TestPolicyRequest {
+  optional string tenant_id = 1;
+  string tool_name = 2;
+  string arguments_json = 3;
+  optional string config_json = 4;
+}
+
+message TestPolicyResponse {
+  string classification = 1;
+  string reason = 2;
+  string matched_rule = 3;
+  string matched_adapter = 4;
+}
+
+message ListPolicyVersionsRequest {
+  optional string tenant_id = 1;
+  int32 limit = 2;
+}
+
+message ListPolicyVersionsResponse {
+  repeated PolicyVersion versions = 1;
+}
+
+// PolicyService manages tenant tool-classification policies and version history.
+service PolicyService {
+  rpc GetPolicy(GetPolicyRequest) returns (GetPolicyResponse);
+  rpc UpdatePolicy(UpdatePolicyRequest) returns (UpdatePolicyResponse);
+  rpc TestPolicy(TestPolicyRequest) returns (TestPolicyResponse);
+  rpc ListPolicyVersions(ListPolicyVersionsRequest) returns (ListPolicyVersionsResponse);
+}
