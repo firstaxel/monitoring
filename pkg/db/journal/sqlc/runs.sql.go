@@ -50,10 +50,10 @@ func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (Run, erro
 
 const getDashboardStats = `-- name: GetDashboardStats :one
 SELECT
-    COUNT(DISTINCT r.id) FILTER (WHERE r.status = 'active') AS active_runs,
-    COUNT(a.id) FILTER (WHERE a.status = 'blocked') AS blocked_actions,
-    COUNT(a.id) FILTER (WHERE a.classification = 'reversible_write') AS reversible_writes,
-    COUNT(a.id) FILTER (WHERE a.status = 'rolled_back') AS rolled_back_actions
+    COUNT(DISTINCT r.id) FILTER (WHERE r.status = 'ACTIVE') AS active_runs,
+    COUNT(a.id) FILTER (WHERE a.status = 'BLOCKED') AS blocked_actions,
+    COUNT(a.id) FILTER (WHERE a.classification = 'REVERSIBLE') AS reversible_writes,
+    COUNT(a.id) FILTER (WHERE a.status = 'ROLLED_BACK') AS rolled_back_actions
 FROM runs r
 LEFT JOIN actions a ON a.run_id = r.id
 WHERE r.tenant_id = $1
@@ -114,9 +114,9 @@ SELECT
     r.status,
     r.created_at,
     COUNT(a.id) AS total_actions,
-    COUNT(a.id) FILTER (WHERE a.classification = 'reversible_write') AS reversible_actions,
-    COUNT(a.id) FILTER (WHERE a.status = 'blocked') AS blocked_actions,
-    COUNT(a.id) FILTER (WHERE a.status = 'rolled_back') AS rolled_back_actions
+    COUNT(a.id) FILTER (WHERE a.classification = 'REVERSIBLE') AS reversible_actions,
+    COUNT(a.id) FILTER (WHERE a.status = 'BLOCKED') AS blocked_actions,
+    COUNT(a.id) FILTER (WHERE a.status = 'ROLLED_BACK') AS rolled_back_actions
 FROM runs r
 LEFT JOIN actions a ON a.run_id = r.id
 WHERE r.tenant_id = $1

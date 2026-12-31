@@ -59,9 +59,8 @@ SELECT
     rolled_back_at
 FROM actions
 WHERE run_id = $1
-  AND status = 'executed'
-  AND classification = 'reversible_write'
-  AND inverse_plan_json IS NOT NULL
+  AND status IN ('EXECUTED', 'ROLLBACK_FAILED')
+  AND classification = 'REVERSIBLE'
 ORDER BY seq_num DESC;
 
 -- name: ListRollbackCandidatesAfterSeq :many
@@ -83,14 +82,13 @@ SELECT
 FROM actions
 WHERE run_id = $1
   AND seq_num > $2
-  AND status = 'executed'
-  AND classification = 'reversible_write'
-  AND inverse_plan_json IS NOT NULL
+  AND status IN ('EXECUTED', 'ROLLBACK_FAILED')
+  AND classification = 'REVERSIBLE'
 ORDER BY seq_num DESC;
 
 -- name: MarkActionRolledBack :one
 UPDATE actions
-SET status = 'rolled_back',
+SET status = 'ROLLED_BACK',
     rolled_back_at = NOW(),
     error_message = NULL
 WHERE id = $1
@@ -98,7 +96,7 @@ RETURNING id, run_id, seq_num, tool_name, adapter_name, classification, argument
 
 -- name: MarkActionRollbackFailed :one
 UPDATE actions
-SET status = 'rollback_failed',
+SET status = 'ROLLBACK_FAILED',
     error_message = $2
 WHERE id = $1
 RETURNING id, run_id, seq_num, tool_name, adapter_name, classification, arguments_json, before_state_json, after_state_json, inverse_plan_json, status, error_message, created_at, rolled_back_at;

@@ -5,7 +5,7 @@ CREATE TABLE runs (
     client_name TEXT NOT NULL,
     target_command TEXT NOT NULL,
     dry_run BOOLEAN NOT NULL DEFAULT FALSE,
-    status TEXT NOT NULL DEFAULT 'active',
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
