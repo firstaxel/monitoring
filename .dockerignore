@@ -1,0 +1,45 @@
+# Build artifacts
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+bin/
+
+# Go workspace
+go.work
+go.work.sum
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Docker
+Dockerfile
+compose.yaml
+docker-compose*.yml
+.dockerignore
+
+# Git
+.git
+.gitignore
+.gitattributes
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Docs
+*.md
+LICENSE
+
+# Tests
+**/*_test.go
+
+# CI / tooling
+.github/
+node_modules/
