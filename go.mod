@@ -3,6 +3,7 @@ module github.com/firstaxel/monitoring
 go 1.27.2
 
 require (
+	github.com/aarondl/null/v9 v9.0.1
 	github.com/go-chi/chi/v5 v5.3.2
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/lmittmann/tint v1.2.1

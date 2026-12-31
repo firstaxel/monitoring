@@ -2,10 +2,15 @@
 GOLANGCI_LINT_VERSION := v2.14.0
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 GOOSE_VERSION := v3.29.0
-GOOSE := go run github.com/pressly/goose/v3/cmd/goose@$(GOOSE_VERSION) -dir pkg/db/migrations
-# Takes DATABASE_URL from the environment, or from .env when it is unset
-# there, as the application does.
+GOOSE_BIN := go run github.com/pressly/goose/v3/cmd/goose@$(GOOSE_VERSION)
+GOOSE := $(GOOSE_BIN) -dir pkg/db/migrations
+GOOSE_POLICY := $(GOOSE_BIN) -dir pkg/db/policy/migrations
+GOOSE_JOURNAL := $(GOOSE_BIN) -dir pkg/db/journal/migrations
+# Takes database URLs from the environment, or from .env when unset there, as
+# the application does.
 LOAD_DATABASE_URL := [ -n "$$DATABASE_URL" ] || { set -a; . ./.env; set +a; };
+LOAD_POLICY_DATABASE_URL := [ -n "$$POLICY_DATABASE_URL" ] || { set -a; . ./.env; set +a; };
+LOAD_JOURNAL_DATABASE_URL := [ -n "$$JOURNAL_DATABASE_URL" ] || { set -a; . ./.env; set +a; };
 
 .DEFAULT_GOAL := help
 
@@ -55,10 +60,15 @@ db: ## Start only PostgreSQL on localhost:5432
 db-down: ## Stop PostgreSQL
 	docker compose stop postgres
 
-.PHONY: migrate migrate-down migrate-new
+.PHONY: migrate migrate-policy migrate-journal migrate-down migrate-new
 
-migrate: ## Apply all migrations
-	@$(LOAD_DATABASE_URL) $(GOOSE) postgres "$$DATABASE_URL" up
+migrate: migrate-policy migrate-journal ## Apply all migrations
+
+migrate-policy: ## Apply policy_db migrations
+	@$(LOAD_POLICY_DATABASE_URL) $(GOOSE_POLICY) postgres "$$POLICY_DATABASE_URL" up
+
+migrate-journal: ## Apply journal_db migrations
+	@$(LOAD_JOURNAL_DATABASE_URL) $(GOOSE_JOURNAL) postgres "$$JOURNAL_DATABASE_URL" up
 
 migrate-down: ## Roll back the last migration
 	@$(LOAD_DATABASE_URL) $(GOOSE) postgres "$$DATABASE_URL" down
