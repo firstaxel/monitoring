@@ -196,7 +196,7 @@ func (r *RemoteInterceptor) fetchEffectivePolicy(ctx context.Context, tenantID s
 	msg := &ingestv1.GetEffectivePolicyRequest{
 		TenantId: optionalNonEmptyString(tenantID),
 	}
-	if hasCached {
+	if hasCached && cached.version > 0 {
 		msg.IfNoneMatchVersion = new(cached.version)
 	}
 
@@ -209,7 +209,7 @@ func (r *RemoteInterceptor) fetchEffectivePolicy(ctx context.Context, tenantID s
 	}
 
 	if resp.Msg.GetNotModified() {
-		if !hasCached || cached.engine == nil {
+		if !hasCached || cached.engine == nil || cached.version <= 0 {
 			return nil, errors.New("server returned not_modified without a cached policy")
 		}
 
@@ -227,9 +227,13 @@ func (r *RemoteInterceptor) fetchEffectivePolicy(ctx context.Context, tenantID s
 	}
 
 	r.policyMu.Lock()
-	r.cachedPolicies[cacheKey] = cachedRemotePolicy{
-		version: pbPolicy.GetVersion(),
-		engine:  engine,
+	if !pbPolicy.GetIsDefault() && pbPolicy.GetVersion() > 0 {
+		r.cachedPolicies[cacheKey] = cachedRemotePolicy{
+			version: pbPolicy.GetVersion(),
+			engine:  engine,
+		}
+	} else {
+		delete(r.cachedPolicies, cacheKey)
 	}
 	r.policyMu.Unlock()
 

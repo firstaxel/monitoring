@@ -67,7 +67,7 @@ func (h *IngestHandler) GetEffectivePolicy(
 		return nil, toConnectError(ctx, err)
 	}
 
-	if req.Msg.IfNoneMatchVersion != nil && pol.Version == *req.Msg.IfNoneMatchVersion {
+	if req.Msg.IfNoneMatchVersion != nil && !pol.IsDefault && pol.Version > 0 && pol.Version == *req.Msg.IfNoneMatchVersion {
 		return connect.NewResponse(&ingestv1.GetEffectivePolicyResponse{
 			NotModified: true,
 			Version:     pol.Version,
@@ -169,6 +169,11 @@ func (h *IngestHandler) BeginRollback(
 		return nil, err
 	}
 
+	pol, err := h.policies.GetPolicy(ctx, tenantID)
+	if err != nil {
+		return nil, toConnectError(ctx, err)
+	}
+
 	var targetSeq *int32
 	if req.Msg.TargetSeqNum != nil {
 		targetSeq = new(*req.Msg.TargetSeqNum)
@@ -194,6 +199,7 @@ func (h *IngestHandler) BeginRollback(
 		RunStatus:      res.RunStatus,
 		Candidates:     pbCandidates,
 		LeaseExpiresAt: optionalTimestamp(res.LeaseExpiresAt),
+		Policy:         policyToProto(pol),
 	}), nil
 }
 

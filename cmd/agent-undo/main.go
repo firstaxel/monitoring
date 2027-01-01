@@ -846,32 +846,6 @@ func runRemoteRollback(
 ) (service.RollbackResult, error) {
 	ingestClient := newIngestServiceClient(serverURL, apiKey)
 
-	policyReq := connect.NewRequest(&ingestv1.GetEffectivePolicyRequest{
-		TenantId: optionalNonEmptyString(tenantID),
-	})
-	setOrgHeader(policyReq.Header(), tenantID)
-
-	policyResp, err := ingestClient.GetEffectivePolicy(ctx, policyReq)
-	if err != nil {
-		return service.RollbackResult{}, fmt.Errorf("fetch effective policy: %w", err)
-	}
-
-	pbPolicy := policyResp.Msg.GetPolicy()
-	if pbPolicy == nil || strings.TrimSpace(pbPolicy.GetConfigJson()) == "" {
-		return service.RollbackResult{}, errors.New("server returned empty effective policy")
-	}
-
-	engine, err := policy.Parse([]byte(pbPolicy.GetConfigJson()))
-	if err != nil {
-		return service.RollbackResult{}, fmt.Errorf("parse effective policy: %w", err)
-	}
-
-	registry, closeAdapters, err := bootstrap.NewAdapterRegistry(ctx, engine.Config(), targetDatabaseURL)
-	if err != nil {
-		return service.RollbackResult{}, err
-	}
-	defer closeAdapters()
-
 	beginMsg := &ingestv1.BeginRollbackRequest{
 		TenantId: optionalNonEmptyString(tenantID),
 		RunId:    runID,
@@ -933,6 +907,28 @@ func runRemoteRollback(
 			)
 		}
 	}()
+
+	pbPolicy := beginResp.Msg.GetPolicy()
+	if pbPolicy == nil || strings.TrimSpace(pbPolicy.GetConfigJson()) == "" {
+		abortErr = errors.New("server returned empty effective policy")
+
+		return service.RollbackResult{}, abortErr
+	}
+
+	engine, err := policy.Parse([]byte(pbPolicy.GetConfigJson()))
+	if err != nil {
+		abortErr = fmt.Errorf("parse effective policy: %w", err)
+
+		return service.RollbackResult{}, abortErr
+	}
+
+	registry, closeAdapters, err := bootstrap.NewAdapterRegistry(ctx, engine.Config(), targetDatabaseURL)
+	if err != nil {
+		abortErr = err
+
+		return service.RollbackResult{}, err
+	}
+	defer closeAdapters()
 
 	for _, candidate := range candidates {
 		if ctxErr := ctx.Err(); ctxErr != nil {

@@ -78,6 +78,7 @@ type rollbackLease struct {
 	tenantID        pgtype.UUID
 	runID           pgtype.UUID
 	initialStatus   string
+	currentStatus   string
 	targetSeq       *int32
 	candidates      map[string]journalsqlc.Action
 	reported        map[string]bool
@@ -480,6 +481,7 @@ func (s *JournalService) BeginRemoteRollback(ctx context.Context, req BeginRemot
 		tenantID:      tid,
 		runID:         rid,
 		initialStatus: runRow.Status,
+		currentStatus: runRow.Status,
 		targetSeq:     targetSeqCopy,
 		candidates:    candidateMap,
 		reported:      make(map[string]bool, len(candidates)),
@@ -565,21 +567,48 @@ func (s *JournalService) ReportRemoteRollbackStep(ctx context.Context, req Repor
 	defer cancel()
 
 	var (
-		updatedRow   journalsqlc.Action
-		hasDBUpdate  bool
-		persistError error
+		updatedRow    journalsqlc.Action
+		updatedRunRow journalsqlc.Run
+		hasDBUpdate   bool
+		runUpdated    bool
+		persistError  error
 	)
 
-	switch status {
-	case RollbackStepRolledBack:
-		updatedRow, persistError = s.repo.MarkActionRolledBack(saveCtx, candidate.ID)
-		hasDBUpdate = persistError == nil
-	case RollbackStepFailed:
-		updatedRow, persistError = s.repo.MarkActionRollbackFailed(saveCtx, journalsqlc.MarkActionRollbackFailedParams{
-			ID:           candidate.ID,
-			ErrorMessage: null.StringFrom(*errMsg),
+	if status == RollbackStepRolledBack || status == RollbackStepFailed {
+		currentStatus := leaseCurrentStatus(lease)
+		persistError = s.repo.InTx(saveCtx, func(q journalsqlc.Querier) error {
+			var txErr error
+
+			switch status {
+			case RollbackStepRolledBack:
+				updatedRow, txErr = q.MarkActionRolledBack(saveCtx, candidate.ID)
+			case RollbackStepFailed:
+				updatedRow, txErr = q.MarkActionRollbackFailed(saveCtx, journalsqlc.MarkActionRollbackFailedParams{
+					ID:           candidate.ID,
+					ErrorMessage: null.StringFrom(*errMsg),
+				})
+			}
+			if txErr != nil {
+				return txErr
+			}
+
+			hasDBUpdate = true
+
+			if status == RollbackStepFailed || currentStatus != RunStatusPartialRollback {
+				updatedRunRow, txErr = q.UpdateRunStatus(saveCtx, journalsqlc.UpdateRunStatusParams{
+					ID:       rid,
+					Status:   RunStatusPartialRollback,
+					TenantID: tid,
+				})
+				if txErr != nil {
+					return txErr
+				}
+
+				runUpdated = true
+			}
+
+			return nil
 		})
-		hasDBUpdate = persistError == nil
 	}
 
 	if persistError != nil {
@@ -592,7 +621,11 @@ func (s *JournalService) ReportRemoteRollbackStep(ctx context.Context, req Repor
 		s.publishAction(saveCtx, actionFromRow(updatedRow))
 	}
 
-	expiresAt, leaseClosed, hasProgress, unlockFn := s.completeLeaseStep(lease, actionID, status, errMsg)
+	if runUpdated {
+		s.publishRun(saveCtx, s.hydrateRun(saveCtx, updatedRunRow))
+	}
+
+	expiresAt, leaseClosed, hasProgress, unlockFn := s.completeLeaseStep(lease, actionID, status, errMsg, runUpdated)
 	if leaseClosed {
 		if hasProgress {
 			s.markPartialRollback(saveCtx, tid, rid)
@@ -832,11 +865,19 @@ func (s *JournalService) abortLeaseStep(ctx context.Context, lease *rollbackLeas
 	}
 }
 
+func leaseCurrentStatus(lease *rollbackLease) string {
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+
+	return lease.currentStatus
+}
+
 func (s *JournalService) completeLeaseStep(
 	lease *rollbackLease,
 	actionID string,
 	status string,
 	errMsg *string,
+	runMarkedPartial bool,
 ) (expiresAt time.Time, leaseClosed bool, hasProgress bool, unlockFn func() error) {
 	ttl := s.effectiveRollbackLeaseTTL()
 
@@ -844,6 +885,9 @@ func (s *JournalService) completeLeaseStep(
 	defer lease.mu.Unlock()
 
 	lease.reported[actionID] = true
+	if runMarkedPartial {
+		lease.currentStatus = RunStatusPartialRollback
+	}
 	switch status {
 	case RollbackStepRolledBack:
 		lease.rolledBackCount++

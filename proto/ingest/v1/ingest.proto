@@ -67,6 +67,7 @@ message BeginRollbackResponse {
   string run_status = 3;
   repeated journal.v1.Action candidates = 4;
   google.protobuf.Timestamp lease_expires_at = 5;
+  policy.v1.Policy policy = 6;
 }
 
 message ReportRollbackStepRequest {
