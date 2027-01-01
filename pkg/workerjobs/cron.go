@@ -69,6 +69,10 @@ type SchedulerConfig struct {
 	DefaultRetentionDays int
 	RetentionInterval    time.Duration
 
+	// BillingLocker optionally guards RunStripeUsageReport with an advisory lock.
+	// Leave nil when UsageFlusher already acquires its own advisory lock
+	// (such as *service.BillingService.FlushUnsyncedUsage) to avoid pinning two
+	// database connections simultaneously.
 	BillingLocker        AdvisoryLocker
 	UsageFlusher         UsageFlusher
 	StripeReportInterval time.Duration
@@ -95,10 +99,6 @@ type Scheduler struct {
 
 // NewScheduler validates cfg and returns a Scheduler ready to Run.
 func NewScheduler(cfg SchedulerConfig) (*Scheduler, error) {
-	if cfg.UsageFlusher != nil && cfg.BillingLocker == nil {
-		return nil, errors.New("workerjobs: billing advisory locker is required when usage flusher is configured")
-	}
-
 	retentionLookup := cfg.RetentionLookup
 	if retentionLookup == nil {
 		retentionLookup = billing.NewNoopQuotaEnforcer(cfg.DefaultRetentionDays)
@@ -275,23 +275,29 @@ func (s *Scheduler) RunRetentionPrune(ctx context.Context) error {
 	})
 }
 
-// RunStripeUsageReport acquires the Stripe usage reporter advisory lock and
-// flushes finalized hourly usage buckets to Stripe.
+// RunStripeUsageReport flushes finalized hourly usage buckets to Stripe,
+// acquiring the Stripe usage reporter advisory lock when BillingLocker is set.
 func (s *Scheduler) RunStripeUsageReport(ctx context.Context) error {
 	if s.usageFlusher == nil {
 		return nil
 	}
 
-	return withAdvisoryLock(ctx, "stripe_usage_reporter", s.billingLocker, lockKeyStripeUsageReporter, func(lockCtx context.Context) error {
-		res, err := s.usageFlusher.FlushUnsyncedUsage(lockCtx)
-		slog.InfoContext(lockCtx, "completed Stripe usage report",
+	runFlush := func(runCtx context.Context) error {
+		res, err := s.usageFlusher.FlushUnsyncedUsage(runCtx)
+		slog.InfoContext(runCtx, "completed Stripe usage report",
 			slog.Int("flushed", res.Flushed),
 			slog.Int("skipped", res.Skipped),
 			slog.Int("failed", res.Failed),
 		)
 
 		return err
-	})
+	}
+
+	if s.billingLocker != nil {
+		return withAdvisoryLock(ctx, "stripe_usage_reporter", s.billingLocker, lockKeyStripeUsageReporter, runFlush)
+	}
+
+	return runFlush(ctx)
 }
 
 // RunAuthCleanup acquires the auth session cleaner advisory lock and deletes

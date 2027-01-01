@@ -12,4 +12,4 @@ CREATE INDEX idx_actions_unpruned_created
 
 -- +goose Down
 DROP INDEX IF EXISTS idx_actions_unpruned_created;
-ALTER TABLE actions DROP COLUMN IF EXISTS snapshots_pruned_at;
+ALTER TABLE actions DROP COLUMN snapshots_pruned_at;

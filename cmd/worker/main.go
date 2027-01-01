@@ -250,7 +250,9 @@ func run() error {
 		slog.InfoContext(ctx, "snapshot retention pruning disabled")
 	}
 	if billingSvc != nil {
-		schedulerCfg.BillingLocker = dbs.billing
+		// Leave BillingLocker nil because BillingService.FlushUnsyncedUsage
+		// already coordinates via billingDB.TryAdvisoryLock internally;
+		// wrapping it here would pin two pool connections simultaneously.
 		schedulerCfg.UsageFlusher = billingSvc
 	}
 	if dbs.auth != nil {
