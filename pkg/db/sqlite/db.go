@@ -26,6 +26,7 @@ import (
 	sqlite3lib "modernc.org/sqlite/lib"
 
 	"github.com/firstaxel/monitoring/pkg/db/migrate"
+	"github.com/firstaxel/monitoring/pkg/retry"
 	"github.com/firstaxel/monitoring/pkg/service"
 )
 
@@ -39,6 +40,9 @@ const (
 	advisoryLockLease         = 30 * time.Second
 	advisoryLockRenewInterval = 10 * time.Second
 	busyTimeoutMillis         = 5000
+	openRetryMaxAttempts      = 8
+	openRetryInitialDelay     = 25 * time.Millisecond
+	openRetryMaxDelay         = 500 * time.Millisecond
 
 	// Fixed-width UTC RFC3339Nano format ensures lexicographic ordering matches
 	// chronological ordering across SQLite TEXT columns.
@@ -100,7 +104,7 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		}
 	}
 
-	dsn := buildDSN(trimmed, isMemory)
+	dsn := buildDSN(trimmed, isMemory, isPlainFile)
 
 	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -110,13 +114,24 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
 
-	if err := sqlDB.PingContext(ctx); err != nil {
+	openRetryOpts := []retry.Option{
+		retry.WithMaxAttempts(openRetryMaxAttempts),
+		retry.WithInitialDelay(openRetryInitialDelay),
+		retry.WithMaxDelay(openRetryMaxDelay),
+		retry.WithRetryIf(isSQLiteBusy),
+	}
+
+	// Retrying SQLITE_BUSY/SQLITE_LOCKED here handles concurrent cold starts
+	// switching a brand-new database into WAL mode or racing on first-boot DDL.
+	if err := retry.Do(ctx, sqlDB.PingContext, openRetryOpts...); err != nil {
 		_ = sqlDB.Close()
 
 		return nil, fmt.Errorf("ping sqlite database: %w", err)
 	}
 
-	if err := migrate.UpSQLite(ctx, sqlDB, Migrations, "migrations"); err != nil {
+	if err := retry.Do(ctx, func(ctx context.Context) error {
+		return migrate.UpSQLite(ctx, sqlDB, Migrations, "migrations")
+	}, openRetryOpts...); err != nil {
 		_ = sqlDB.Close()
 
 		return nil, fmt.Errorf("migrate sqlite database: %w", err)
@@ -427,7 +442,7 @@ func isMemoryDSN(dsn string) bool {
 	return strings.EqualFold(q.Get("mode"), "memory")
 }
 
-func buildDSN(dbPath string, isMemory bool) string {
+func buildDSN(dbPath string, isMemory, isPlainFile bool) string {
 	params := []string{
 		fmt.Sprintf("_busy_timeout=%d", busyTimeoutMillis),
 		"_foreign_keys=on",
@@ -435,6 +450,15 @@ func buildDSN(dbPath string, isMemory bool) string {
 	}
 	if !isMemory {
 		params = append(params, "_journal_mode=WAL")
+	}
+
+	if isPlainFile {
+		// Encode plain file paths as SQLite file: URIs so characters like '?',
+		// '#', and '%' are treated as literal filename bytes rather than URI
+		// query/fragment delimiters.
+		escaped := sqliteURIPathReplacer.Replace(filepath.ToSlash(dbPath))
+
+		return "file:" + escaped + "?" + strings.Join(params, "&")
 	}
 
 	sep := "?"
@@ -445,6 +469,12 @@ func buildDSN(dbPath string, isMemory bool) string {
 	return dbPath + sep + strings.Join(params, "&")
 }
 
+var sqliteURIPathReplacer = strings.NewReplacer(
+	"%", "%25",
+	"?", "%3F",
+	"#", "%23",
+)
+
 func newLockOwnerID() (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -452,6 +482,17 @@ func newLockOwnerID() (string, error) {
 	}
 
 	return hex.EncodeToString(b[:]), nil
+}
+
+func isSQLiteBusy(err error) bool {
+	sqliteErr, ok := errors.AsType[*sqlite.Error](err)
+	if !ok {
+		return false
+	}
+
+	primary := sqliteErr.Code() & 0xff
+
+	return primary == sqlite3lib.SQLITE_BUSY || primary == sqlite3lib.SQLITE_LOCKED
 }
 
 func mapError(err error) error {
