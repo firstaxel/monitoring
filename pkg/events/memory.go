@@ -129,9 +129,13 @@ func (b *MemoryBus) Publish(ctx context.Context, subject string, msg Message) er
 	}
 
 	prepared := cloneMessageForPublish(ctx, trimmedSubject, msg)
-	for _, sub := range targets {
+	for i, sub := range targets {
+		delivery := prepared
+		if i > 0 {
+			delivery = cloneMessage(prepared)
+		}
 		select {
-		case sub.ch <- prepared:
+		case sub.ch <- delivery:
 		case <-sub.done:
 		case <-ctx.Done():
 			return ctx.Err()
@@ -331,9 +335,13 @@ func (b *MemoryBus) routeToDLQ(
 	b.mu.RUnlock()
 	defer b.pubWG.Done()
 
-	for _, target := range targets {
+	for i, target := range targets {
+		delivery := dlqMsg
+		if i > 0 {
+			delivery = cloneMessage(dlqMsg)
+		}
 		select {
-		case target.ch <- dlqMsg:
+		case target.ch <- delivery:
 		case <-target.done:
 		default:
 			slog.ErrorContext(ctx, "dlq subscriber buffer full, dropping event",

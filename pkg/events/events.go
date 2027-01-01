@@ -301,6 +301,9 @@ func buildDLQMessage(stream, consumer string, orig Message, delivered uint64, ha
 		headers = make(map[string]string, 6)
 	}
 
+	if orig.ID != "" {
+		headers[HeaderEventID] = orig.ID
+	}
 	headers[HeaderSourceStream] = stream
 	headers[HeaderSourceSubject] = orig.Subject
 	headers[HeaderSourceConsumer] = consumer
@@ -310,11 +313,27 @@ func buildDLQMessage(stream, consumer string, orig Message, delivered uint64, ha
 		headers[HeaderLastError] = handlerErr.Error()
 	}
 
+	var dlqID string
+	if orig.ID != "" {
+		dlqID = fmt.Sprintf("%s:%s:%s", orig.ID, stream, consumer)
+	} else if generated, err := newUUID(); err == nil {
+		dlqID = generated
+	}
+
 	return Message{
-		ID:      orig.ID,
+		ID:      dlqID,
 		Subject: SubjectToDLQ(orig.Subject),
 		Headers: headers,
 		Data:    slices.Clone(orig.Data),
+	}
+}
+
+func cloneMessage(msg Message) Message {
+	return Message{
+		ID:      msg.ID,
+		Subject: msg.Subject,
+		Headers: maps.Clone(msg.Headers),
+		Data:    slices.Clone(msg.Data),
 	}
 }
 

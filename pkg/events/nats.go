@@ -123,7 +123,7 @@ func NewNATSBus(ctx context.Context, natsURL string, opts ...NATSOption) (*NATSB
 			slog.WarnContext(stopCtx, "nats connection disconnected")
 		}),
 		nats.ReconnectHandler(func(nc *nats.Conn) {
-			slog.InfoContext(stopCtx, "nats connection reconnected", slog.String("url", nc.ConnectedUrl()))
+			slog.InfoContext(stopCtx, "nats connection reconnected", slog.String("url", nc.ConnectedUrlRedacted()))
 		}),
 		nats.ClosedHandler(func(_ *nats.Conn) {
 			slog.InfoContext(stopCtx, "nats connection closed")
@@ -403,7 +403,7 @@ func (b *NATSBus) handleMessage(
 				slog.Uint64("delivery_count", delivered),
 				slog.Any("error", dlqErr),
 			)
-			if nakErr := jm.Nak(); nakErr != nil {
+			if nakErr := jm.NakWithDelay(defaultConsumerBackoff[0]); nakErr != nil {
 				slog.WarnContext(msgCtx, "failed to nack event after dlq failure",
 					slog.String("subject", msg.Subject),
 					slog.String("event_id", msg.ID),
@@ -432,15 +432,17 @@ func (b *NATSBus) handleMessage(
 		return
 	}
 
+	retryDelay := retryDelayForDelivery(delivered)
 	slog.WarnContext(msgCtx, "event handler failed, scheduling retry",
 		slog.String("stream", stream),
 		slog.String("consumer", consumer),
 		slog.String("subject", msg.Subject),
 		slog.String("event_id", msg.ID),
 		slog.Uint64("delivery_count", delivered),
+		slog.Duration("retry_delay", retryDelay),
 		slog.Any("error", err),
 	)
-	if nakErr := jm.Nak(); nakErr != nil {
+	if nakErr := jm.NakWithDelay(retryDelay); nakErr != nil {
 		slog.WarnContext(msgCtx, "failed to nack event for retry",
 			slog.String("subject", msg.Subject),
 			slog.String("event_id", msg.ID),
@@ -473,13 +475,28 @@ func consumerBackoff(maxDeliver int) []time.Duration {
 	return slices.Clone(defaultConsumerBackoff[:min(len(defaultConsumerBackoff), maxDeliver-1)])
 }
 
+func retryDelayForDelivery(delivered uint64) time.Duration {
+	if len(defaultConsumerBackoff) == 0 {
+		return time.Second
+	}
+	if delivered <= 1 {
+		return defaultConsumerBackoff[0]
+	}
+
+	idx := min(delivered-1, uint64(len(defaultConsumerBackoff)-1))
+
+	return defaultConsumerBackoff[idx]
+}
+
 func toNATSMsg(msg Message) *nats.Msg {
 	hdr := nats.Header{}
 	for k, v := range msg.Headers {
 		hdr.Set(k, v)
 	}
 	if msg.ID != "" {
-		hdr.Set(HeaderEventID, msg.ID)
+		if strings.TrimSpace(hdr.Get(HeaderEventID)) == "" {
+			hdr.Set(HeaderEventID, msg.ID)
+		}
 		hdr.Set(jetstream.MsgIDHeader, msg.ID)
 	}
 
