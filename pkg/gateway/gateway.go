@@ -44,6 +44,7 @@ type Config struct {
 	AuthCookieSecure       bool
 	PublicAuthRateLimit    RateLimitRule
 	AuthenticatedRateLimit RateLimitRule
+	AuthMissRateLimit      RateLimitRule
 	MaxBodyBytes           int64
 	APIKeyCacheTTL         time.Duration
 	MembershipCacheTTL     time.Duration
@@ -94,6 +95,8 @@ func New(cfg Config, deps Dependencies) (*Gateway, error) {
 		InternalAuthSecret: cfg.InternalAuthSecret,
 		AuthClient:         deps.AuthClient,
 		Cache:              deps.Cache,
+		Limiter:            deps.Limiter,
+		AuthMissRateLimit:  cfg.AuthMissRateLimit,
 		APIKeyCacheTTL:     cfg.APIKeyCacheTTL,
 		MembershipCacheTTL: cfg.MembershipCacheTTL,
 	})

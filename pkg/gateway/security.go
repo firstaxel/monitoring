@@ -39,6 +39,13 @@ const (
 	// authenticated RPC rate limiting.
 	DefaultAuthenticatedRateWindow = time.Minute
 
+	// DefaultAuthMissRateLimit is the default per-IP sliding-window limit on
+	// bearer authentication cache misses forwarded to AuthService.AuthenticateBearer.
+	DefaultAuthMissRateLimit = 60
+	// DefaultAuthMissRateWindow is the default sliding window for per-IP bearer
+	// authentication cache-miss rate limiting.
+	DefaultAuthMissRateWindow = time.Minute
+
 	// DefaultMaxBodyBytes is the default request body size cap (4 MiB) enforced
 	// on non-streaming RPC routes.
 	DefaultMaxBodyBytes int64 = 4 << 20
@@ -139,6 +146,18 @@ func setSecurityHeaders(h http.Header, isHTTPS bool) {
 	if isHTTPS {
 		h.Set("Strict-Transport-Security", hstsValue)
 	}
+}
+
+func deleteSecurityHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	h.Del("X-Content-Type-Options")
+	h.Del("X-Frame-Options")
+	h.Del("Referrer-Policy")
+	h.Del("Permissions-Policy")
+	h.Del("Content-Security-Policy")
+	h.Del("Strict-Transport-Security")
 }
 
 // OriginAllowlist enforces strict CORS and CSRF Origin validation against the
@@ -570,7 +589,7 @@ func allowRequest(
 		return true
 	}
 
-	retrySeconds := max(int(math.Ceil(retryAfter.Seconds())), 1)
+	retrySeconds := retryAfterSeconds(retryAfter)
 	slog.WarnContext(ctx, "gateway rate limit exceeded",
 		slog.String("procedure", procedure),
 		slog.String("rate_limit_key", key),
@@ -579,10 +598,19 @@ func allowRequest(
 		slog.Int("retry_after_seconds", retrySeconds),
 	)
 
+	writeRateLimitError(w, retryAfter)
+	return false
+}
+
+func retryAfterSeconds(retryAfter time.Duration) int {
+	return max(int(math.Ceil(retryAfter.Seconds())), 1)
+}
+
+func writeRateLimitError(w http.ResponseWriter, retryAfter time.Duration) {
+	retrySeconds := retryAfterSeconds(retryAfter)
 	w.Header().Set(headerRetryAfter, strconv.Itoa(retrySeconds))
 	writeConnectError(w, http.StatusTooManyRequests, connectCodeResourceExhausted,
 		fmt.Sprintf("rate limit exceeded; retry after %ds", retrySeconds))
-	return false
 }
 
 // BodySizeLimit caps the request body size on non-streaming routes using

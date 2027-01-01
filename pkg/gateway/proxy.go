@@ -119,7 +119,7 @@ func newReverseProxy(
 				}
 			}
 			deleteInternalHeaders(resp.Header)
-			setSecurityHeaders(resp.Header, isHTTPSRequest(resp.Request, trustedProxies))
+			deleteSecurityHeaders(resp.Header)
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {

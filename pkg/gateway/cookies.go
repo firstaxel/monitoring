@@ -147,13 +147,13 @@ func (*CookieBridge) ModifyResponse(resp *http.Response) error {
 		return nil
 	}
 
-	addVary(resp.Header, "Cookie")
-	resp.Header.Set("Cache-Control", "no-store")
-	resp.Header.Set("Pragma", "no-cache")
-
 	if !state.interceptResponse {
 		return nil
 	}
+
+	addVary(resp.Header, "Cookie")
+	resp.Header.Set("Cache-Control", "no-store")
+	resp.Header.Set("Pragma", "no-cache")
 
 	if resp.StatusCode != http.StatusOK || resp.Body == nil {
 		return nil
@@ -222,11 +222,10 @@ func (w *logoutCookieWriter) WriteHeader(statusCode int) {
 		addVary(w.Header(), "Cookie")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Pragma", "no-cache")
-		// Clear the refresh cookie for Logout responses once CSRF checks passed,
-		// except on transient upstream/rate-limit failures or API-key rejections.
-		if statusCode < http.StatusInternalServerError &&
-			statusCode != http.StatusTooManyRequests &&
-			statusCode != http.StatusForbidden {
+		// Clear the refresh cookie only when upstream Logout succeeded (2xx),
+		// so an expired access JWT (401) or bad request (400) never orphans
+		// the active session before the browser can refresh and retry Logout.
+		if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices {
 			w.Header().Add("Set-Cookie", clearingRefreshCookie(w.secure).String())
 		}
 	}

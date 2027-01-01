@@ -55,6 +55,8 @@ type AuthConfig struct {
 	InternalAuthSecret string
 	AuthClient         authv1connect.AuthServiceClient
 	Cache              ratelimit.Cache
+	Limiter            ratelimit.Limiter
+	AuthMissRateLimit  RateLimitRule
 	APIKeyCacheTTL     time.Duration
 	MembershipCacheTTL time.Duration
 	Now                func() time.Time
@@ -70,6 +72,8 @@ type Authenticator struct {
 	secret             string
 	authClient         authv1connect.AuthServiceClient
 	cache              ratelimit.Cache
+	limiter            ratelimit.Limiter
+	authMissRule       RateLimitRule
 	apiKeyCacheTTL     time.Duration
 	membershipCacheTTL time.Duration
 	now                func() time.Time
@@ -96,6 +100,13 @@ func NewAuthenticator(cfg AuthConfig) (*Authenticator, error) {
 	if membershipTTL <= 0 {
 		membershipTTL = ratelimit.DefaultMembershipCacheTTL
 	}
+	authMissRule := cfg.AuthMissRateLimit
+	if authMissRule.Limit <= 0 {
+		authMissRule.Limit = DefaultAuthMissRateLimit
+	}
+	if authMissRule.Window <= 0 {
+		authMissRule.Window = DefaultAuthMissRateWindow
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -107,6 +118,8 @@ func NewAuthenticator(cfg AuthConfig) (*Authenticator, error) {
 		secret:             cfg.InternalAuthSecret,
 		authClient:         cfg.AuthClient,
 		cache:              cfg.Cache,
+		limiter:            cfg.Limiter,
+		authMissRule:       authMissRule,
 		apiKeyCacheTTL:     apiKeyTTL,
 		membershipCacheTTL: membershipTTL,
 		now:                nowFn,
@@ -194,7 +207,12 @@ func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		principal, apiKeyHash, err := a.authenticateBearer(r.Context(), procedure, token, requestedOrgID)
+		clientIP := ClientIPFromContext(r.Context())
+		if clientIP == "" {
+			clientIP = fallbackPeerString(r.RemoteAddr)
+		}
+
+		principal, apiKeyHash, err := a.authenticateBearer(r.Context(), procedure, clientIP, token, requestedOrgID)
 		if err != nil {
 			writeAuthError(r.Context(), w, procedure, err)
 			return
@@ -279,9 +297,51 @@ type cachedMembershipEntry struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
+type rateLimitExceededError struct {
+	retryAfter time.Duration
+}
+
+func (e *rateLimitExceededError) Error() string {
+	return fmt.Sprintf("rate limit exceeded; retry after %ds", retryAfterSeconds(e.retryAfter))
+}
+
+func (a *Authenticator) checkAuthMissRateLimit(ctx context.Context, procedure, clientIP string) error {
+	if a.limiter == nil {
+		return nil
+	}
+	if clientIP == "" {
+		clientIP = "unknown"
+	}
+	key := "gw:auth_miss_ip:" + clientIP
+
+	allowed, retryAfter, err := a.limiter.Allow(ctx, key, a.authMissRule.Limit, a.authMissRule.Window)
+	if err != nil {
+		// Fail open on limiter backend outages, matching Allow/PublicAuthRateLimit.
+		slog.ErrorContext(ctx, "gateway auth cache-miss rate limiter check failed",
+			slog.String("procedure", procedure),
+			slog.String("rate_limit_key", key),
+			slog.Any("error", err),
+		)
+		return nil
+	}
+	if allowed {
+		return nil
+	}
+
+	slog.WarnContext(ctx, "gateway auth cache-miss rate limit exceeded",
+		slog.String("procedure", procedure),
+		slog.String("rate_limit_key", key),
+		slog.Int("limit", a.authMissRule.Limit),
+		slog.Duration("window", a.authMissRule.Window),
+		slog.Int("retry_after_seconds", retryAfterSeconds(retryAfter)),
+	)
+	return &rateLimitExceededError{retryAfter: retryAfter}
+}
+
 func (a *Authenticator) authenticateBearer(
 	ctx context.Context,
 	procedure string,
+	clientIP string,
 	token string,
 	requestedOrgID string,
 ) (principal middleware.Principal, apiKeyHash string, err error) {
@@ -295,6 +355,10 @@ func (a *Authenticator) authenticateBearer(
 				)
 			}
 			return cached, keyHash, nil
+		}
+
+		if err := a.checkAuthMissRateLimit(ctx, procedure, clientIP); err != nil {
+			return middleware.Principal{}, "", err
 		}
 
 		verified, err := a.callAuthenticateBearer(ctx, token, requestedOrgID)
@@ -311,6 +375,10 @@ func (a *Authenticator) authenticateBearer(
 	tokenHash := sha256Hex(token)
 	if cached, hit := a.lookupCachedJWT(ctx, tokenHash, requestedOrgID); hit {
 		return cached, "", nil
+	}
+
+	if err := a.checkAuthMissRateLimit(ctx, procedure, clientIP); err != nil {
+		return middleware.Principal{}, "", err
 	}
 
 	verified, err := a.callAuthenticateBearer(ctx, token, requestedOrgID)
@@ -686,6 +754,11 @@ func parseJWTExpiry(rawToken string) (time.Time, bool) {
 }
 
 func writeAuthError(ctx context.Context, w http.ResponseWriter, procedure string, err error) {
+	if rlErr, ok := errors.AsType[*rateLimitExceededError](err); ok {
+		writeRateLimitError(w, rlErr.retryAfter)
+		return
+	}
+
 	if connectErr, ok := errors.AsType[*connect.Error](err); ok {
 		switch connectErr.Code() {
 		case connect.CodeInvalidArgument:
