@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/firstaxel/monitoring/gen/policy/v1/policyv1connect"
 	"github.com/firstaxel/monitoring/pkg/bootstrap"
 	journaldb "github.com/firstaxel/monitoring/pkg/db/journal"
+	"github.com/firstaxel/monitoring/pkg/db/migrate"
 	policydb "github.com/firstaxel/monitoring/pkg/db/policy"
 	"github.com/firstaxel/monitoring/pkg/env"
 	"github.com/firstaxel/monitoring/pkg/handler"
@@ -69,6 +71,12 @@ func run() error {
 	log.Configure(config.LogLevel, config.LogFormat)
 	bootstrap.LogBuildInfo(ctx)
 
+	if config.AutoMigrate {
+		if err := autoMigrate(ctx, config); err != nil {
+			return err
+		}
+	}
+
 	policyDB, journalDB, err := bootstrap.ConnectDualDBs(ctx, config)
 	if err != nil {
 		return err
@@ -99,6 +107,30 @@ func run() error {
 	}
 
 	return a.serve(ctx)
+}
+
+func autoMigrate(ctx context.Context, config *bootstrap.Config) error {
+	targets := []struct {
+		name       string
+		urlFn      func() (string, error)
+		migrations fs.FS
+	}{
+		{name: "policy", urlFn: config.PolicyDatabaseURL, migrations: policydb.Migrations},
+		{name: "journal", urlFn: config.JournalDatabaseURL, migrations: journaldb.Migrations},
+	}
+
+	for _, target := range targets {
+		url, err := target.urlFn()
+		if err != nil {
+			return err
+		}
+
+		if err := migrate.UpPostgres(ctx, url, target.migrations, "migrations"); err != nil {
+			return fmt.Errorf("migrate %s database: %w", target.name, err)
+		}
+	}
+
+	return nil
 }
 
 // serve runs the HTTP/Connect-Go server (with h2c for HTTP/2 gRPC + HTTP/1.1

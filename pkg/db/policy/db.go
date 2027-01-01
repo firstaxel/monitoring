@@ -6,6 +6,7 @@ package policydb
 
 import (
 	"context"
+	"embed"
 	"errors"
 	"fmt"
 	"time"
@@ -16,6 +17,11 @@ import (
 	"github.com/firstaxel/monitoring/pkg/db"
 	policysqlc "github.com/firstaxel/monitoring/pkg/db/policy/sqlc"
 )
+
+// Migrations embeds the SQL migration files for the policy_db schema.
+//
+//go:embed migrations/*.sql
+var Migrations embed.FS
 
 const cleanupTimeout = 5 * time.Second
 
