@@ -12,6 +12,72 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const approveDeviceAuthCode = `-- name: ApproveDeviceAuthCode :one
+UPDATE device_auth_codes
+SET status = 'APPROVED',
+    org_id = $2,
+    approved_by = $3,
+    api_key_id = $4,
+    encrypted_api_key = $5
+WHERE id = $1
+  AND status = 'PENDING'
+  AND expires_at > NOW()
+RETURNING id, device_code_hash, user_code, client_name, status, org_id, approved_by, api_key_id, encrypted_api_key, expires_at, consumed_at, created_at
+`
+
+type ApproveDeviceAuthCodeParams struct {
+	ID              pgtype.UUID `json:"id"`
+	OrgID           pgtype.UUID `json:"orgId"`
+	ApprovedBy      pgtype.UUID `json:"approvedBy"`
+	ApiKeyID        pgtype.UUID `json:"apiKeyId"`
+	EncryptedApiKey []byte      `json:"encryptedApiKey"`
+}
+
+func (q *Queries) ApproveDeviceAuthCode(ctx context.Context, arg ApproveDeviceAuthCodeParams) (DeviceAuthCode, error) {
+	row := q.db.QueryRow(ctx, approveDeviceAuthCode,
+		arg.ID,
+		arg.OrgID,
+		arg.ApprovedBy,
+		arg.ApiKeyID,
+		arg.EncryptedApiKey,
+	)
+	var i DeviceAuthCode
+	err := row.Scan(
+		&i.ID,
+		&i.DeviceCodeHash,
+		&i.UserCode,
+		&i.ClientName,
+		&i.Status,
+		&i.OrgID,
+		&i.ApprovedBy,
+		&i.ApiKeyID,
+		&i.EncryptedApiKey,
+		&i.ExpiresAt,
+		&i.ConsumedAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const consumeDeviceAuthCode = `-- name: ConsumeDeviceAuthCode :execrows
+UPDATE device_auth_codes
+SET status = 'CONSUMED',
+    encrypted_api_key = NULL,
+    consumed_at = NOW()
+WHERE id = $1
+  AND status = 'APPROVED'
+  AND expires_at > NOW()
+  AND encrypted_api_key IS NOT NULL
+`
+
+func (q *Queries) ConsumeDeviceAuthCode(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, consumeDeviceAuthCode, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const countMembersByOrg = `-- name: CountMembersByOrg :one
 SELECT COUNT(*)
 FROM memberships
@@ -90,6 +156,46 @@ func (q *Queries) CreateAPIKey(ctx context.Context, arg CreateAPIKeyParams) (Api
 		&i.LastUsedAt,
 		&i.ExpiresAt,
 		&i.RevokedAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const createDeviceAuthCode = `-- name: CreateDeviceAuthCode :one
+INSERT INTO device_auth_codes (id, device_code_hash, user_code, client_name, status, expires_at)
+VALUES ($1, $2, $3, $4, 'PENDING', $5)
+RETURNING id, device_code_hash, user_code, client_name, status, org_id, approved_by, api_key_id, encrypted_api_key, expires_at, consumed_at, created_at
+`
+
+type CreateDeviceAuthCodeParams struct {
+	ID             pgtype.UUID        `json:"id"`
+	DeviceCodeHash string             `json:"deviceCodeHash"`
+	UserCode       string             `json:"userCode"`
+	ClientName     string             `json:"clientName"`
+	ExpiresAt      pgtype.Timestamptz `json:"expiresAt"`
+}
+
+func (q *Queries) CreateDeviceAuthCode(ctx context.Context, arg CreateDeviceAuthCodeParams) (DeviceAuthCode, error) {
+	row := q.db.QueryRow(ctx, createDeviceAuthCode,
+		arg.ID,
+		arg.DeviceCodeHash,
+		arg.UserCode,
+		arg.ClientName,
+		arg.ExpiresAt,
+	)
+	var i DeviceAuthCode
+	err := row.Scan(
+		&i.ID,
+		&i.DeviceCodeHash,
+		&i.UserCode,
+		&i.ClientName,
+		&i.Status,
+		&i.OrgID,
+		&i.ApprovedBy,
+		&i.ApiKeyID,
+		&i.EncryptedApiKey,
+		&i.ExpiresAt,
+		&i.ConsumedAt,
 		&i.CreatedAt,
 	)
 	return i, err
@@ -316,6 +422,19 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, e
 	return i, err
 }
 
+const deleteExpiredDeviceAuthCodes = `-- name: DeleteExpiredDeviceAuthCodes :execrows
+DELETE FROM device_auth_codes
+WHERE expires_at < NOW()
+`
+
+func (q *Queries) DeleteExpiredDeviceAuthCodes(ctx context.Context) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteExpiredDeviceAuthCodes)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteExpiredEmailVerificationTokens = `-- name: DeleteExpiredEmailVerificationTokens :execrows
 DELETE FROM email_verification_tokens
 WHERE expires_at < NOW() OR used_at IS NOT NULL
@@ -373,6 +492,61 @@ func (q *Queries) DeleteMembership(ctx context.Context, arg DeleteMembershipPara
 	return result.RowsAffected(), nil
 }
 
+const denyDeviceAuthCode = `-- name: DenyDeviceAuthCode :one
+UPDATE device_auth_codes
+SET status = 'DENIED',
+    org_id = $2,
+    approved_by = $3,
+    encrypted_api_key = NULL
+WHERE id = $1
+  AND status = 'PENDING'
+  AND expires_at > NOW()
+RETURNING id, device_code_hash, user_code, client_name, status, org_id, approved_by, api_key_id, encrypted_api_key, expires_at, consumed_at, created_at
+`
+
+type DenyDeviceAuthCodeParams struct {
+	ID         pgtype.UUID `json:"id"`
+	OrgID      pgtype.UUID `json:"orgId"`
+	ApprovedBy pgtype.UUID `json:"approvedBy"`
+}
+
+func (q *Queries) DenyDeviceAuthCode(ctx context.Context, arg DenyDeviceAuthCodeParams) (DeviceAuthCode, error) {
+	row := q.db.QueryRow(ctx, denyDeviceAuthCode, arg.ID, arg.OrgID, arg.ApprovedBy)
+	var i DeviceAuthCode
+	err := row.Scan(
+		&i.ID,
+		&i.DeviceCodeHash,
+		&i.UserCode,
+		&i.ClientName,
+		&i.Status,
+		&i.OrgID,
+		&i.ApprovedBy,
+		&i.ApiKeyID,
+		&i.EncryptedApiKey,
+		&i.ExpiresAt,
+		&i.ConsumedAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const expireDeviceAuthCode = `-- name: ExpireDeviceAuthCode :execrows
+UPDATE device_auth_codes
+SET status = 'EXPIRED',
+    encrypted_api_key = NULL
+WHERE id = $1
+  AND status IN ('PENDING', 'APPROVED')
+  AND expires_at <= NOW()
+`
+
+func (q *Queries) ExpireDeviceAuthCode(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, expireDeviceAuthCode, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getAPIKeyByHash = `-- name: GetAPIKeyByHash :one
 SELECT id, org_id, created_by, name, key_prefix, key_hash, scopes, last_used_at, expires_at, revoked_at, created_at
 FROM api_keys
@@ -423,6 +597,60 @@ func (q *Queries) GetAPIKeyByIDAndOrg(ctx context.Context, arg GetAPIKeyByIDAndO
 		&i.LastUsedAt,
 		&i.ExpiresAt,
 		&i.RevokedAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const getDeviceAuthCodeByHashForUpdate = `-- name: GetDeviceAuthCodeByHashForUpdate :one
+SELECT id, device_code_hash, user_code, client_name, status, org_id, approved_by, api_key_id, encrypted_api_key, expires_at, consumed_at, created_at
+FROM device_auth_codes
+WHERE device_code_hash = $1
+FOR UPDATE
+`
+
+func (q *Queries) GetDeviceAuthCodeByHashForUpdate(ctx context.Context, deviceCodeHash string) (DeviceAuthCode, error) {
+	row := q.db.QueryRow(ctx, getDeviceAuthCodeByHashForUpdate, deviceCodeHash)
+	var i DeviceAuthCode
+	err := row.Scan(
+		&i.ID,
+		&i.DeviceCodeHash,
+		&i.UserCode,
+		&i.ClientName,
+		&i.Status,
+		&i.OrgID,
+		&i.ApprovedBy,
+		&i.ApiKeyID,
+		&i.EncryptedApiKey,
+		&i.ExpiresAt,
+		&i.ConsumedAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const getDeviceAuthCodeByUserCodeForUpdate = `-- name: GetDeviceAuthCodeByUserCodeForUpdate :one
+SELECT id, device_code_hash, user_code, client_name, status, org_id, approved_by, api_key_id, encrypted_api_key, expires_at, consumed_at, created_at
+FROM device_auth_codes
+WHERE user_code = $1
+FOR UPDATE
+`
+
+func (q *Queries) GetDeviceAuthCodeByUserCodeForUpdate(ctx context.Context, userCode string) (DeviceAuthCode, error) {
+	row := q.db.QueryRow(ctx, getDeviceAuthCodeByUserCodeForUpdate, userCode)
+	var i DeviceAuthCode
+	err := row.Scan(
+		&i.ID,
+		&i.DeviceCodeHash,
+		&i.UserCode,
+		&i.ClientName,
+		&i.Status,
+		&i.OrgID,
+		&i.ApprovedBy,
+		&i.ApiKeyID,
+		&i.EncryptedApiKey,
+		&i.ExpiresAt,
+		&i.ConsumedAt,
 		&i.CreatedAt,
 	)
 	return i, err

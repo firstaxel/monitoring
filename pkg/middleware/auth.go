@@ -534,11 +534,13 @@ func DefaultRPCPolicies() map[string]RPCPolicy {
 
 	return map[string]RPCPolicy{
 		// Public auth RPCs.
-		"/auth.v1.AuthService/Register":      public,
-		"/auth.v1.AuthService/Login":         public,
-		"/auth.v1.AuthService/RefreshToken":  public,
-		"/auth.v1.AuthService/OAuthCallback": public,
-		"/auth.v1.AuthService/VerifyEmail":   public,
+		"/auth.v1.AuthService/Register":        public,
+		"/auth.v1.AuthService/Login":           public,
+		"/auth.v1.AuthService/RefreshToken":    public,
+		"/auth.v1.AuthService/OAuthCallback":   public,
+		"/auth.v1.AuthService/VerifyEmail":     public,
+		"/auth.v1.AuthService/StartDeviceAuth": public,
+		"/auth.v1.AuthService/PollDeviceAuth":  public,
 
 		// User-scoped authenticated auth RPCs (no org required).
 		"/auth.v1.AuthService/Logout":           authenticated,
@@ -547,12 +549,13 @@ func DefaultRPCPolicies() map[string]RPCPolicy {
 		"/auth.v1.AuthService/AcceptInvitation": authenticated,
 
 		// Org-scoped auth RPCs.
-		"/auth.v1.AuthService/ListAPIKeys":      {Access: AccessOrg, AllowedRoles: auditorRoles, RequiredScopes: []string{ScopeAPIKeysRead}},
-		"/auth.v1.AuthService/CreateAPIKey":     {Access: AccessOrg, AllowedRoles: developerRoles},
-		"/auth.v1.AuthService/RevokeAPIKey":     {Access: AccessOrg, AllowedRoles: adminRoles},
-		"/auth.v1.AuthService/InviteMember":     {Access: AccessOrg, AllowedRoles: adminRoles},
-		"/auth.v1.AuthService/UpdateMemberRole": {Access: AccessOrg, AllowedRoles: adminRoles},
-		"/auth.v1.AuthService/RemoveMember":     {Access: AccessOrg, AllowedRoles: adminRoles},
+		"/auth.v1.AuthService/ListAPIKeys":       {Access: AccessOrg, AllowedRoles: auditorRoles, RequiredScopes: []string{ScopeAPIKeysRead}},
+		"/auth.v1.AuthService/CreateAPIKey":      {Access: AccessOrg, AllowedRoles: developerRoles},
+		"/auth.v1.AuthService/RevokeAPIKey":      {Access: AccessOrg, AllowedRoles: adminRoles},
+		"/auth.v1.AuthService/ApproveDeviceAuth": {Access: AccessOrg, AllowedRoles: developerRoles, AllowAPIKey: false},
+		"/auth.v1.AuthService/InviteMember":      {Access: AccessOrg, AllowedRoles: adminRoles},
+		"/auth.v1.AuthService/UpdateMemberRole":  {Access: AccessOrg, AllowedRoles: adminRoles},
+		"/auth.v1.AuthService/RemoveMember":      {Access: AccessOrg, AllowedRoles: adminRoles},
 
 		// PolicyService RPCs.
 		"/policy.v1.PolicyService/GetPolicy":          {Access: AccessOrg, AllowedRoles: auditorRoles, RequiredScopes: []string{ScopePolicyRead}},

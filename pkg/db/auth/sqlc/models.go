@@ -23,6 +23,21 @@ type ApiKey struct {
 	CreatedAt  pgtype.Timestamptz `json:"createdAt"`
 }
 
+type DeviceAuthCode struct {
+	ID              pgtype.UUID        `json:"id"`
+	DeviceCodeHash  string             `json:"deviceCodeHash"`
+	UserCode        string             `json:"userCode"`
+	ClientName      string             `json:"clientName"`
+	Status          string             `json:"status"`
+	OrgID           pgtype.UUID        `json:"orgId"`
+	ApprovedBy      pgtype.UUID        `json:"approvedBy"`
+	ApiKeyID        pgtype.UUID        `json:"apiKeyId"`
+	EncryptedApiKey []byte             `json:"encryptedApiKey"`
+	ExpiresAt       pgtype.Timestamptz `json:"expiresAt"`
+	ConsumedAt      pgtype.Timestamptz `json:"consumedAt"`
+	CreatedAt       pgtype.Timestamptz `json:"createdAt"`
+}
+
 type EmailVerificationToken struct {
 	ID        pgtype.UUID        `json:"id"`
 	UserID    pgtype.UUID        `json:"userId"`

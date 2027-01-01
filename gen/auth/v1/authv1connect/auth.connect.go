@@ -71,6 +71,15 @@ const (
 	// AuthServiceRevokeAPIKeyProcedure is the fully-qualified name of the AuthService's RevokeAPIKey
 	// RPC.
 	AuthServiceRevokeAPIKeyProcedure = "/auth.v1.AuthService/RevokeAPIKey"
+	// AuthServiceStartDeviceAuthProcedure is the fully-qualified name of the AuthService's
+	// StartDeviceAuth RPC.
+	AuthServiceStartDeviceAuthProcedure = "/auth.v1.AuthService/StartDeviceAuth"
+	// AuthServiceApproveDeviceAuthProcedure is the fully-qualified name of the AuthService's
+	// ApproveDeviceAuth RPC.
+	AuthServiceApproveDeviceAuthProcedure = "/auth.v1.AuthService/ApproveDeviceAuth"
+	// AuthServicePollDeviceAuthProcedure is the fully-qualified name of the AuthService's
+	// PollDeviceAuth RPC.
+	AuthServicePollDeviceAuthProcedure = "/auth.v1.AuthService/PollDeviceAuth"
 	// AuthServiceAuthenticateBearerProcedure is the fully-qualified name of the AuthService's
 	// AuthenticateBearer RPC.
 	AuthServiceAuthenticateBearerProcedure = "/auth.v1.AuthService/AuthenticateBearer"
@@ -96,6 +105,9 @@ type AuthServiceClient interface {
 	CreateAPIKey(context.Context, *connect.Request[v1.CreateAPIKeyRequest]) (*connect.Response[v1.CreateAPIKeyResponse], error)
 	ListAPIKeys(context.Context, *connect.Request[v1.ListAPIKeysRequest]) (*connect.Response[v1.ListAPIKeysResponse], error)
 	RevokeAPIKey(context.Context, *connect.Request[v1.RevokeAPIKeyRequest]) (*connect.Response[v1.RevokeAPIKeyResponse], error)
+	StartDeviceAuth(context.Context, *connect.Request[v1.StartDeviceAuthRequest]) (*connect.Response[v1.StartDeviceAuthResponse], error)
+	ApproveDeviceAuth(context.Context, *connect.Request[v1.ApproveDeviceAuthRequest]) (*connect.Response[v1.ApproveDeviceAuthResponse], error)
+	PollDeviceAuth(context.Context, *connect.Request[v1.PollDeviceAuthRequest]) (*connect.Response[v1.PollDeviceAuthResponse], error)
 	// Internal-only RPCs protected by InternalAuthInterceptor and excluded from
 	// gateway DefaultRPCPolicies.
 	AuthenticateBearer(context.Context, *connect.Request[v1.AuthenticateBearerRequest]) (*connect.Response[v1.AuthenticateBearerResponse], error)
@@ -203,6 +215,24 @@ func NewAuthServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 			connect.WithSchema(authServiceMethods.ByName("RevokeAPIKey")),
 			connect.WithClientOptions(opts...),
 		),
+		startDeviceAuth: connect.NewClient[v1.StartDeviceAuthRequest, v1.StartDeviceAuthResponse](
+			httpClient,
+			baseURL+AuthServiceStartDeviceAuthProcedure,
+			connect.WithSchema(authServiceMethods.ByName("StartDeviceAuth")),
+			connect.WithClientOptions(opts...),
+		),
+		approveDeviceAuth: connect.NewClient[v1.ApproveDeviceAuthRequest, v1.ApproveDeviceAuthResponse](
+			httpClient,
+			baseURL+AuthServiceApproveDeviceAuthProcedure,
+			connect.WithSchema(authServiceMethods.ByName("ApproveDeviceAuth")),
+			connect.WithClientOptions(opts...),
+		),
+		pollDeviceAuth: connect.NewClient[v1.PollDeviceAuthRequest, v1.PollDeviceAuthResponse](
+			httpClient,
+			baseURL+AuthServicePollDeviceAuthProcedure,
+			connect.WithSchema(authServiceMethods.ByName("PollDeviceAuth")),
+			connect.WithClientOptions(opts...),
+		),
 		authenticateBearer: connect.NewClient[v1.AuthenticateBearerRequest, v1.AuthenticateBearerResponse](
 			httpClient,
 			baseURL+AuthServiceAuthenticateBearerProcedure,
@@ -235,6 +265,9 @@ type authServiceClient struct {
 	createAPIKey       *connect.Client[v1.CreateAPIKeyRequest, v1.CreateAPIKeyResponse]
 	listAPIKeys        *connect.Client[v1.ListAPIKeysRequest, v1.ListAPIKeysResponse]
 	revokeAPIKey       *connect.Client[v1.RevokeAPIKeyRequest, v1.RevokeAPIKeyResponse]
+	startDeviceAuth    *connect.Client[v1.StartDeviceAuthRequest, v1.StartDeviceAuthResponse]
+	approveDeviceAuth  *connect.Client[v1.ApproveDeviceAuthRequest, v1.ApproveDeviceAuthResponse]
+	pollDeviceAuth     *connect.Client[v1.PollDeviceAuthRequest, v1.PollDeviceAuthResponse]
 	authenticateBearer *connect.Client[v1.AuthenticateBearerRequest, v1.AuthenticateBearerResponse]
 	countOrgMembers    *connect.Client[v1.CountOrgMembersRequest, v1.CountOrgMembersResponse]
 }
@@ -314,6 +347,21 @@ func (c *authServiceClient) RevokeAPIKey(ctx context.Context, req *connect.Reque
 	return c.revokeAPIKey.CallUnary(ctx, req)
 }
 
+// StartDeviceAuth calls auth.v1.AuthService.StartDeviceAuth.
+func (c *authServiceClient) StartDeviceAuth(ctx context.Context, req *connect.Request[v1.StartDeviceAuthRequest]) (*connect.Response[v1.StartDeviceAuthResponse], error) {
+	return c.startDeviceAuth.CallUnary(ctx, req)
+}
+
+// ApproveDeviceAuth calls auth.v1.AuthService.ApproveDeviceAuth.
+func (c *authServiceClient) ApproveDeviceAuth(ctx context.Context, req *connect.Request[v1.ApproveDeviceAuthRequest]) (*connect.Response[v1.ApproveDeviceAuthResponse], error) {
+	return c.approveDeviceAuth.CallUnary(ctx, req)
+}
+
+// PollDeviceAuth calls auth.v1.AuthService.PollDeviceAuth.
+func (c *authServiceClient) PollDeviceAuth(ctx context.Context, req *connect.Request[v1.PollDeviceAuthRequest]) (*connect.Response[v1.PollDeviceAuthResponse], error) {
+	return c.pollDeviceAuth.CallUnary(ctx, req)
+}
+
 // AuthenticateBearer calls auth.v1.AuthService.AuthenticateBearer.
 func (c *authServiceClient) AuthenticateBearer(ctx context.Context, req *connect.Request[v1.AuthenticateBearerRequest]) (*connect.Response[v1.AuthenticateBearerResponse], error) {
 	return c.authenticateBearer.CallUnary(ctx, req)
@@ -341,6 +389,9 @@ type AuthServiceHandler interface {
 	CreateAPIKey(context.Context, *connect.Request[v1.CreateAPIKeyRequest]) (*connect.Response[v1.CreateAPIKeyResponse], error)
 	ListAPIKeys(context.Context, *connect.Request[v1.ListAPIKeysRequest]) (*connect.Response[v1.ListAPIKeysResponse], error)
 	RevokeAPIKey(context.Context, *connect.Request[v1.RevokeAPIKeyRequest]) (*connect.Response[v1.RevokeAPIKeyResponse], error)
+	StartDeviceAuth(context.Context, *connect.Request[v1.StartDeviceAuthRequest]) (*connect.Response[v1.StartDeviceAuthResponse], error)
+	ApproveDeviceAuth(context.Context, *connect.Request[v1.ApproveDeviceAuthRequest]) (*connect.Response[v1.ApproveDeviceAuthResponse], error)
+	PollDeviceAuth(context.Context, *connect.Request[v1.PollDeviceAuthRequest]) (*connect.Response[v1.PollDeviceAuthResponse], error)
 	// Internal-only RPCs protected by InternalAuthInterceptor and excluded from
 	// gateway DefaultRPCPolicies.
 	AuthenticateBearer(context.Context, *connect.Request[v1.AuthenticateBearerRequest]) (*connect.Response[v1.AuthenticateBearerResponse], error)
@@ -444,6 +495,24 @@ func NewAuthServiceHandler(svc AuthServiceHandler, opts ...connect.HandlerOption
 		connect.WithSchema(authServiceMethods.ByName("RevokeAPIKey")),
 		connect.WithHandlerOptions(opts...),
 	)
+	authServiceStartDeviceAuthHandler := connect.NewUnaryHandler(
+		AuthServiceStartDeviceAuthProcedure,
+		svc.StartDeviceAuth,
+		connect.WithSchema(authServiceMethods.ByName("StartDeviceAuth")),
+		connect.WithHandlerOptions(opts...),
+	)
+	authServiceApproveDeviceAuthHandler := connect.NewUnaryHandler(
+		AuthServiceApproveDeviceAuthProcedure,
+		svc.ApproveDeviceAuth,
+		connect.WithSchema(authServiceMethods.ByName("ApproveDeviceAuth")),
+		connect.WithHandlerOptions(opts...),
+	)
+	authServicePollDeviceAuthHandler := connect.NewUnaryHandler(
+		AuthServicePollDeviceAuthProcedure,
+		svc.PollDeviceAuth,
+		connect.WithSchema(authServiceMethods.ByName("PollDeviceAuth")),
+		connect.WithHandlerOptions(opts...),
+	)
 	authServiceAuthenticateBearerHandler := connect.NewUnaryHandler(
 		AuthServiceAuthenticateBearerProcedure,
 		svc.AuthenticateBearer,
@@ -488,6 +557,12 @@ func NewAuthServiceHandler(svc AuthServiceHandler, opts ...connect.HandlerOption
 			authServiceListAPIKeysHandler.ServeHTTP(w, r)
 		case AuthServiceRevokeAPIKeyProcedure:
 			authServiceRevokeAPIKeyHandler.ServeHTTP(w, r)
+		case AuthServiceStartDeviceAuthProcedure:
+			authServiceStartDeviceAuthHandler.ServeHTTP(w, r)
+		case AuthServiceApproveDeviceAuthProcedure:
+			authServiceApproveDeviceAuthHandler.ServeHTTP(w, r)
+		case AuthServicePollDeviceAuthProcedure:
+			authServicePollDeviceAuthHandler.ServeHTTP(w, r)
 		case AuthServiceAuthenticateBearerProcedure:
 			authServiceAuthenticateBearerHandler.ServeHTTP(w, r)
 		case AuthServiceCountOrgMembersProcedure:
@@ -559,6 +634,18 @@ func (UnimplementedAuthServiceHandler) ListAPIKeys(context.Context, *connect.Req
 
 func (UnimplementedAuthServiceHandler) RevokeAPIKey(context.Context, *connect.Request[v1.RevokeAPIKeyRequest]) (*connect.Response[v1.RevokeAPIKeyResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("auth.v1.AuthService.RevokeAPIKey is not implemented"))
+}
+
+func (UnimplementedAuthServiceHandler) StartDeviceAuth(context.Context, *connect.Request[v1.StartDeviceAuthRequest]) (*connect.Response[v1.StartDeviceAuthResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("auth.v1.AuthService.StartDeviceAuth is not implemented"))
+}
+
+func (UnimplementedAuthServiceHandler) ApproveDeviceAuth(context.Context, *connect.Request[v1.ApproveDeviceAuthRequest]) (*connect.Response[v1.ApproveDeviceAuthResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("auth.v1.AuthService.ApproveDeviceAuth is not implemented"))
+}
+
+func (UnimplementedAuthServiceHandler) PollDeviceAuth(context.Context, *connect.Request[v1.PollDeviceAuthRequest]) (*connect.Response[v1.PollDeviceAuthResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("auth.v1.AuthService.PollDeviceAuth is not implemented"))
 }
 
 func (UnimplementedAuthServiceHandler) AuthenticateBearer(context.Context, *connect.Request[v1.AuthenticateBearerRequest]) (*connect.Response[v1.AuthenticateBearerResponse], error) {

@@ -33,6 +33,9 @@ type AuthService interface {
 	CreateAPIKey(ctx context.Context, req service.CreateAPIKeyRequest) (service.CreateAPIKeyResult, error)
 	ListAPIKeys(ctx context.Context, orgID string) ([]service.APIKey, error)
 	RevokeAPIKey(ctx context.Context, req service.RevokeAPIKeyRequest) (service.APIKey, error)
+	StartDeviceAuth(ctx context.Context, clientName string) (service.StartDeviceAuthResult, error)
+	ApproveDeviceAuth(ctx context.Context, req service.ApproveDeviceAuthRequest) (service.ApproveDeviceAuthResult, error)
+	PollDeviceAuth(ctx context.Context, deviceCode string) (service.PollDeviceAuthResult, error)
 	AuthenticateBearer(ctx context.Context, token, requestedOrgID string) (service.AuthPrincipal, error)
 	CountOrgMembers(ctx context.Context, orgID string) (int64, error)
 }
@@ -397,6 +400,94 @@ func (h *AuthHandler) RevokeAPIKey(
 	return connect.NewResponse(&authv1.RevokeAPIKeyResponse{
 		ApiKey: apiKeyToProto(key),
 	}), nil
+}
+
+// StartDeviceAuth initiates a CLI device authorization flow.
+func (h *AuthHandler) StartDeviceAuth(
+	ctx context.Context,
+	req *connect.Request[authv1.StartDeviceAuthRequest],
+) (*connect.Response[authv1.StartDeviceAuthResponse], error) {
+	res, err := h.svc.StartDeviceAuth(ctx, req.Msg.GetClientName())
+	if err != nil {
+		return nil, toConnectError(ctx, err)
+	}
+
+	return connect.NewResponse(&authv1.StartDeviceAuthResponse{
+		DeviceCode:              res.DeviceCode,
+		UserCode:                res.UserCode,
+		VerificationUri:         res.VerificationURI,
+		VerificationUriComplete: res.VerificationURIComplete,
+		ExpiresInSeconds:        res.ExpiresInSeconds,
+		IntervalSeconds:         res.IntervalSeconds,
+	}), nil
+}
+
+// ApproveDeviceAuth approves or denies a pending CLI device login from an
+// authenticated interactive user session.
+func (h *AuthHandler) ApproveDeviceAuth(
+	ctx context.Context,
+	req *connect.Request[authv1.ApproveDeviceAuthRequest],
+) (*connect.Response[authv1.ApproveDeviceAuthResponse], error) {
+	userID, err := requirePrincipalUserID(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	orgID, err := requireOrgID(ctx, req.Msg.OrgId)
+	if err != nil {
+		return nil, err
+	}
+
+	res, err := h.svc.ApproveDeviceAuth(ctx, service.ApproveDeviceAuthRequest{
+		OrgID:      orgID,
+		ApprovedBy: userID,
+		UserCode:   req.Msg.GetUserCode(),
+		Approve:    req.Msg.GetApprove(),
+		KeyName:    req.Msg.GetKeyName(),
+		Scopes:     req.Msg.GetScopes(),
+	})
+	if err != nil {
+		return nil, toConnectError(ctx, err)
+	}
+
+	resp := &authv1.ApproveDeviceAuthResponse{
+		Status: res.Status,
+	}
+	if res.APIKeyID != "" {
+		resp.ApiKeyId = new(res.APIKeyID)
+	}
+	if res.KeyPrefix != "" {
+		resp.KeyPrefix = new(res.KeyPrefix)
+	}
+
+	return connect.NewResponse(resp), nil
+}
+
+// PollDeviceAuth polls a device authorization request and returns the minted
+// API key exactly once after approval.
+func (h *AuthHandler) PollDeviceAuth(
+	ctx context.Context,
+	req *connect.Request[authv1.PollDeviceAuthRequest],
+) (*connect.Response[authv1.PollDeviceAuthResponse], error) {
+	res, err := h.svc.PollDeviceAuth(ctx, req.Msg.GetDeviceCode())
+	if err != nil {
+		return nil, toConnectError(ctx, err)
+	}
+
+	resp := &authv1.PollDeviceAuthResponse{
+		Status: res.Status,
+	}
+	if res.APIKey != "" {
+		resp.ApiKey = new(res.APIKey)
+	}
+	if res.OrgID != "" {
+		resp.OrgId = new(res.OrgID)
+	}
+	if res.KeyPrefix != "" {
+		resp.KeyPrefix = new(res.KeyPrefix)
+	}
+
+	return connect.NewResponse(resp), nil
 }
 
 // AuthenticateBearer validates a bearer JWT or API key for an internal caller.

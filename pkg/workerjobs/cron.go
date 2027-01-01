@@ -52,13 +52,14 @@ type UsageFlusher interface {
 	FlushUnsyncedUsage(ctx context.Context) (service.FlushUsageResult, error)
 }
 
-// AuthCleaner removes expired auth sessions, invitations, and email
-// verification tokens. *authdb.DB satisfies this interface.
+// AuthCleaner removes expired auth sessions, invitations, email verification
+// tokens, and device authorization codes. *authdb.DB satisfies this interface.
 type AuthCleaner interface {
 	AdvisoryLocker
 	DeleteExpiredSessions(ctx context.Context) (int64, error)
 	DeleteExpiredOrAcceptedInvitations(ctx context.Context) (int64, error)
 	DeleteExpiredEmailVerificationTokens(ctx context.Context) (int64, error)
+	DeleteExpiredDeviceAuthCodes(ctx context.Context) (int64, error)
 }
 
 // SchedulerConfig configures the periodic background jobs executed by
@@ -301,8 +302,8 @@ func (s *Scheduler) RunStripeUsageReport(ctx context.Context) error {
 }
 
 // RunAuthCleanup acquires the auth session cleaner advisory lock and deletes
-// expired sessions, expired or accepted invitations, and expired email
-// verification tokens.
+// expired sessions, expired or accepted invitations, expired email
+// verification tokens, and expired device authorization codes.
 func (s *Scheduler) RunAuthCleanup(ctx context.Context) error {
 	if s.authCleaner == nil {
 		return nil
@@ -310,10 +311,11 @@ func (s *Scheduler) RunAuthCleanup(ctx context.Context) error {
 
 	return withAdvisoryLock(ctx, "auth_session_cleaner", s.authCleaner, lockKeyAuthSessionCleaner, func(lockCtx context.Context) error {
 		var (
-			sessionsDeleted    int64
-			invitationsDeleted int64
-			tokensDeleted      int64
-			errs               []error
+			sessionsDeleted        int64
+			invitationsDeleted     int64
+			tokensDeleted          int64
+			deviceAuthCodesDeleted int64
+			errs                   []error
 		)
 
 		if n, err := s.authCleaner.DeleteExpiredSessions(lockCtx); err != nil {
@@ -334,10 +336,17 @@ func (s *Scheduler) RunAuthCleanup(ctx context.Context) error {
 			tokensDeleted = n
 		}
 
+		if n, err := s.authCleaner.DeleteExpiredDeviceAuthCodes(lockCtx); err != nil {
+			errs = append(errs, fmt.Errorf("delete expired device auth codes: %w", err))
+		} else {
+			deviceAuthCodesDeleted = n
+		}
+
 		slog.InfoContext(lockCtx, "completed auth cleanup",
 			slog.Int64("sessions_deleted", sessionsDeleted),
 			slog.Int64("invitations_deleted", invitationsDeleted),
 			slog.Int64("verification_tokens_deleted", tokensDeleted),
+			slog.Int64("device_auth_codes_deleted", deviceAuthCodesDeleted),
 		)
 
 		return errors.Join(errs...)

@@ -240,6 +240,55 @@ message CountOrgMembersResponse {
   int64 count = 1;
 }
 
+// StartDeviceAuthRequest initiates an OAuth-style device authorization flow for
+// the developer CLI.
+message StartDeviceAuthRequest {
+  optional string client_name = 1;
+}
+
+// StartDeviceAuthResponse returns the secret device_code for CLI polling and
+// the human-readable user_code and verification URL for browser approval.
+message StartDeviceAuthResponse {
+  string device_code = 1;
+  string user_code = 2;
+  string verification_uri = 3;
+  string verification_uri_complete = 4;
+  int32 expires_in_seconds = 5;
+  int32 interval_seconds = 6;
+}
+
+// ApproveDeviceAuthRequest approves or denies a pending CLI device login from
+// an authenticated interactive user session.
+message ApproveDeviceAuthRequest {
+  optional string org_id = 1;
+  string user_code = 2;
+  bool approve = 3;
+  optional string key_name = 4;
+  repeated string scopes = 5;
+}
+
+// ApproveDeviceAuthResponse reports the outcome of approving or denying a CLI
+// device login without exposing the minted plaintext API key to the browser.
+message ApproveDeviceAuthResponse {
+  string status = 1;
+  optional string api_key_id = 2;
+  optional string key_prefix = 3;
+}
+
+// PollDeviceAuthRequest polls for the approval status of a CLI device login.
+message PollDeviceAuthRequest {
+  string device_code = 1;
+}
+
+// PollDeviceAuthResponse returns the current status and, exactly once upon
+// approval, the newly minted plaintext API key.
+message PollDeviceAuthResponse {
+  string status = 1;
+  optional string api_key = 2;
+  optional string org_id = 3;
+  optional string key_prefix = 4;
+}
+
 // AuthService provides self-contained authentication, multi-org RBAC, OAuth
 // callback exchange, email verification, and scoped API key management.
 service AuthService {
@@ -258,6 +307,9 @@ service AuthService {
   rpc CreateAPIKey(CreateAPIKeyRequest) returns (CreateAPIKeyResponse);
   rpc ListAPIKeys(ListAPIKeysRequest) returns (ListAPIKeysResponse);
   rpc RevokeAPIKey(RevokeAPIKeyRequest) returns (RevokeAPIKeyResponse);
+  rpc StartDeviceAuth(StartDeviceAuthRequest) returns (StartDeviceAuthResponse);
+  rpc ApproveDeviceAuth(ApproveDeviceAuthRequest) returns (ApproveDeviceAuthResponse);
+  rpc PollDeviceAuth(PollDeviceAuthRequest) returns (PollDeviceAuthResponse);
 
   // Internal-only RPCs protected by InternalAuthInterceptor and excluded from
   // gateway DefaultRPCPolicies.

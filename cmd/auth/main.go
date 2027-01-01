@@ -26,6 +26,7 @@ import (
 	"github.com/firstaxel/monitoring/pkg/handler"
 	"github.com/firstaxel/monitoring/pkg/log"
 	"github.com/firstaxel/monitoring/pkg/middleware"
+	"github.com/firstaxel/monitoring/pkg/secretbox"
 	"github.com/firstaxel/monitoring/pkg/service"
 	"github.com/firstaxel/monitoring/pkg/telemetry"
 )
@@ -153,8 +154,21 @@ func run() error {
 		opts = append(opts, service.WithMemberQuotaEnforcer(remoteMemberQuota{client: billingClient}))
 	}
 
+	var encKey []byte
+	if strings.TrimSpace(cfg.EncryptionKey) != "" {
+		parsedKey, parseErr := secretbox.ParseKey(cfg.EncryptionKey)
+		if parseErr != nil {
+			return fmt.Errorf("parse ENCRYPTION_KEY: %w", parseErr)
+		}
+		encKey = parsedKey
+	} else {
+		slog.WarnContext(ctx, "ENCRYPTION_KEY is unset; device-code CLI login approval is unavailable")
+	}
+
 	authSvc, err := service.NewAuthService(authDB, service.AuthConfig{
 		JWTSigningKey:      cfg.JWTSigningKey,
+		EncryptionKey:      encKey,
+		AppPublicURL:       cfg.AppPublicURL,
 		AllowSignup:        cfg.AllowSignup,
 		GitHubClientID:     cfg.GitHubClientID,
 		GitHubClientSecret: cfg.GitHubClientSecret,
@@ -188,6 +202,8 @@ func run() error {
 			authv1connect.AuthServiceRefreshTokenProcedure,
 			authv1connect.AuthServiceOAuthCallbackProcedure,
 			authv1connect.AuthServiceVerifyEmailProcedure,
+			authv1connect.AuthServiceStartDeviceAuthProcedure,
+			authv1connect.AuthServicePollDeviceAuthProcedure,
 		),
 		middleware.WithInternalOnlyProcedures(
 			authv1connect.AuthServiceAuthenticateBearerProcedure,

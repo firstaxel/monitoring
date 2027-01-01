@@ -216,3 +216,65 @@ UPDATE api_keys
 SET revoked_at = NOW()
 WHERE id = $1 AND org_id = $2 AND revoked_at IS NULL
 RETURNING id, org_id, created_by, name, key_prefix, key_hash, scopes, last_used_at, expires_at, revoked_at, created_at;
+
+-- name: CreateDeviceAuthCode :one
+INSERT INTO device_auth_codes (id, device_code_hash, user_code, client_name, status, expires_at)
+VALUES ($1, $2, $3, $4, 'PENDING', $5)
+RETURNING id, device_code_hash, user_code, client_name, status, org_id, approved_by, api_key_id, encrypted_api_key, expires_at, consumed_at, created_at;
+
+-- name: GetDeviceAuthCodeByUserCodeForUpdate :one
+SELECT id, device_code_hash, user_code, client_name, status, org_id, approved_by, api_key_id, encrypted_api_key, expires_at, consumed_at, created_at
+FROM device_auth_codes
+WHERE user_code = $1
+FOR UPDATE;
+
+-- name: ApproveDeviceAuthCode :one
+UPDATE device_auth_codes
+SET status = 'APPROVED',
+    org_id = $2,
+    approved_by = $3,
+    api_key_id = $4,
+    encrypted_api_key = $5
+WHERE id = $1
+  AND status = 'PENDING'
+  AND expires_at > NOW()
+RETURNING id, device_code_hash, user_code, client_name, status, org_id, approved_by, api_key_id, encrypted_api_key, expires_at, consumed_at, created_at;
+
+-- name: DenyDeviceAuthCode :one
+UPDATE device_auth_codes
+SET status = 'DENIED',
+    org_id = $2,
+    approved_by = $3,
+    encrypted_api_key = NULL
+WHERE id = $1
+  AND status = 'PENDING'
+  AND expires_at > NOW()
+RETURNING id, device_code_hash, user_code, client_name, status, org_id, approved_by, api_key_id, encrypted_api_key, expires_at, consumed_at, created_at;
+
+-- name: GetDeviceAuthCodeByHashForUpdate :one
+SELECT id, device_code_hash, user_code, client_name, status, org_id, approved_by, api_key_id, encrypted_api_key, expires_at, consumed_at, created_at
+FROM device_auth_codes
+WHERE device_code_hash = $1
+FOR UPDATE;
+
+-- name: ConsumeDeviceAuthCode :execrows
+UPDATE device_auth_codes
+SET status = 'CONSUMED',
+    encrypted_api_key = NULL,
+    consumed_at = NOW()
+WHERE id = $1
+  AND status = 'APPROVED'
+  AND expires_at > NOW()
+  AND encrypted_api_key IS NOT NULL;
+
+-- name: ExpireDeviceAuthCode :execrows
+UPDATE device_auth_codes
+SET status = 'EXPIRED',
+    encrypted_api_key = NULL
+WHERE id = $1
+  AND status IN ('PENDING', 'APPROVED')
+  AND expires_at <= NOW();
+
+-- name: DeleteExpiredDeviceAuthCodes :execrows
+DELETE FROM device_auth_codes
+WHERE expires_at < NOW();

@@ -32,6 +32,7 @@ import (
 	"github.com/firstaxel/monitoring/pkg/db"
 	authsqlc "github.com/firstaxel/monitoring/pkg/db/auth/sqlc"
 	"github.com/firstaxel/monitoring/pkg/events"
+	"github.com/firstaxel/monitoring/pkg/secretbox"
 )
 
 // Organization RBAC role constants stored in auth_db.memberships and invitations.
@@ -68,13 +69,31 @@ const (
 	ScopePolicyWrite  = "policy:write"
 )
 
+// Device authorization status constants stored in auth_db.device_auth_codes.
+const (
+	DeviceAuthStatusPending  = "PENDING"
+	DeviceAuthStatusApproved = "APPROVED"
+	DeviceAuthStatusConsumed = "CONSUMED"
+	DeviceAuthStatusDenied   = "DENIED"
+	DeviceAuthStatusExpired  = "EXPIRED"
+)
+
 const (
 	defaultAccessTokenTTL       = 15 * time.Minute
 	defaultRefreshTokenTTL      = 30 * 24 * time.Hour
 	defaultInvitationTTL        = 7 * 24 * time.Hour
 	defaultEmailVerificationTTL = 24 * time.Hour
-	defaultOAuthHTTPTimeout     = 10 * time.Second
-	maxOAuthResponseBytes       = 1 << 20
+	defaultDeviceAuthTTL        = 10 * time.Minute
+	defaultDeviceAuthInterval   = 5 * time.Second
+	defaultDeviceAuthClientName = "agent-undo-cli"
+	defaultAppPublicURL         = "http://localhost:3000"
+	maxDeviceAuthClientNameLen  = 128
+	maxDeviceCodeInsertAttempts = 5
+	deviceUserCodeLen           = 8
+	// Crockford base32 without 0/O/1/I/L/U to avoid visual ambiguity.
+	deviceUserCodeAlphabet  = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
+	defaultOAuthHTTPTimeout = 10 * time.Second
+	maxOAuthResponseBytes   = 1 << 20
 
 	minJWTSigningKeyBytes = 32
 	minPasswordBytes      = 8
@@ -171,6 +190,8 @@ type OAuthEndpoints struct {
 // OAuth provider credentials.
 type AuthConfig struct {
 	JWTSigningKey               string
+	EncryptionKey               []byte
+	AppPublicURL                string
 	AllowSignup                 bool
 	RequireVerifiedEmailForKeys bool
 	AccessTokenTTL              time.Duration
@@ -512,6 +533,45 @@ type RevokeAPIKeyRequest struct {
 	APIKeyID string
 }
 
+// StartDeviceAuthResult contains the secret device code for CLI polling and
+// the user-facing code and verification URLs for browser approval.
+type StartDeviceAuthResult struct {
+	DeviceCode              string
+	UserCode                string
+	VerificationURI         string
+	VerificationURIComplete string
+	ExpiresInSeconds        int32
+	IntervalSeconds         int32
+}
+
+// ApproveDeviceAuthRequest contains the inputs for approving or denying a
+// pending CLI device authorization from an authenticated user session.
+type ApproveDeviceAuthRequest struct {
+	OrgID      string
+	ApprovedBy string
+	UserCode   string
+	Approve    bool
+	KeyName    string
+	Scopes     []string
+}
+
+// ApproveDeviceAuthResult reports the status and non-secret key metadata
+// resulting from approving or denying a device authorization request.
+type ApproveDeviceAuthResult struct {
+	Status    string
+	APIKeyID  string
+	KeyPrefix string
+}
+
+// PollDeviceAuthResult reports the current status of a device authorization
+// request and, exactly once upon approval, the plaintext API key.
+type PollDeviceAuthResult struct {
+	Status    string
+	APIKey    string
+	OrgID     string
+	KeyPrefix string
+}
+
 // BootstrapAdminResult reports the outcome of BootstrapAdmin.
 type BootstrapAdminResult struct {
 	User         User
@@ -538,6 +598,8 @@ type AuthService struct {
 	repo                  AuthRepository
 	cfg                   AuthConfig
 	jwtKey                []byte
+	encryptionKey         []byte
+	appPublicURL          string
 	httpClient            *http.Client
 	oauthEndpoints        OAuthEndpoints
 	oauthProviders        map[string]OAuthProvider
@@ -563,6 +625,14 @@ func NewAuthService(repo AuthRepository, cfg AuthConfig, opts ...AuthOption) (*A
 	if len(cfg.JWTSigningKey) < minJWTSigningKeyBytes {
 		return nil, fmt.Errorf("auth: jwt signing key must be at least %d bytes", minJWTSigningKeyBytes)
 	}
+	if len(cfg.EncryptionKey) != 0 && len(cfg.EncryptionKey) != secretbox.KeySize {
+		return nil, fmt.Errorf("auth: encryption key must be %d bytes", secretbox.KeySize)
+	}
+
+	appPublicURL := strings.TrimRight(strings.TrimSpace(cfg.AppPublicURL), "/")
+	if appPublicURL == "" {
+		appPublicURL = defaultAppPublicURL
+	}
 
 	if cfg.AccessTokenTTL <= 0 {
 		cfg.AccessTokenTTL = defaultAccessTokenTTL
@@ -578,9 +648,11 @@ func NewAuthService(repo AuthRepository, cfg AuthConfig, opts ...AuthOption) (*A
 	}
 
 	svc := &AuthService{
-		repo:   repo,
-		cfg:    cfg,
-		jwtKey: []byte(cfg.JWTSigningKey),
+		repo:          repo,
+		cfg:           cfg,
+		jwtKey:        []byte(cfg.JWTSigningKey),
+		encryptionKey: slices.Clone(cfg.EncryptionKey),
+		appPublicURL:  appPublicURL,
 		httpClient: &http.Client{
 			Timeout: defaultOAuthHTTPTimeout,
 		},
@@ -1962,6 +2034,417 @@ func (s *AuthService) RevokeAPIKey(ctx context.Context, req RevokeAPIKeyRequest)
 	return apiKeyFromRow(row), nil
 }
 
+// StartDeviceAuth creates a pending 10-minute CLI device authorization record
+// storing only the SHA-256 hash of device_code.
+func (s *AuthService) StartDeviceAuth(ctx context.Context, clientName string) (StartDeviceAuthResult, error) {
+	effectiveClient := strings.TrimSpace(clientName)
+	if effectiveClient == "" {
+		effectiveClient = defaultDeviceAuthClientName
+	}
+	if len([]rune(effectiveClient)) > maxDeviceAuthClientNameLen {
+		return StartDeviceAuthResult{}, validationError(fmt.Sprintf("client_name must not exceed %d characters", maxDeviceAuthClientNameLen))
+	}
+
+	var (
+		row        authsqlc.DeviceAuthCode
+		deviceCode string
+		userCode   string
+	)
+
+	for attempt := range maxDeviceCodeInsertAttempts {
+		rawDeviceCode, deviceCodeHash, err := generateTokenAndHash()
+		if err != nil {
+			return StartDeviceAuthResult{}, fmt.Errorf("generate device code: %w", err)
+		}
+
+		candidateUserCode, err := generateDeviceUserCode()
+		if err != nil {
+			return StartDeviceAuthResult{}, fmt.Errorf("generate device user code: %w", err)
+		}
+
+		id, err := newUUID()
+		if err != nil {
+			return StartDeviceAuthResult{}, err
+		}
+
+		expiresAt := time.Now().UTC().Add(defaultDeviceAuthTTL)
+
+		created, err := s.repo.CreateDeviceAuthCode(ctx, authsqlc.CreateDeviceAuthCodeParams{
+			ID:             id,
+			DeviceCodeHash: deviceCodeHash,
+			UserCode:       candidateUserCode,
+			ClientName:     effectiveClient,
+			ExpiresAt:      pgtype.Timestamptz{Time: expiresAt, Valid: true},
+		})
+		if err != nil {
+			if db.IsUniqueViolation(err) && attempt < maxDeviceCodeInsertAttempts-1 {
+				continue
+			}
+
+			return StartDeviceAuthResult{}, fmt.Errorf("create device auth code: %w", err)
+		}
+
+		row = created
+		deviceCode = rawDeviceCode
+		userCode = candidateUserCode
+		break
+	}
+
+	verificationURI := s.appPublicURL + "/cli/authorize"
+	verificationURIComplete := verificationURI + "?code=" + url.QueryEscape(userCode)
+
+	slog.InfoContext(ctx, "device auth started",
+		slog.String("device_auth_id", formatUUID(row.ID)),
+		slog.String("client_name", row.ClientName),
+	)
+
+	return StartDeviceAuthResult{
+		DeviceCode:              deviceCode,
+		UserCode:                userCode,
+		VerificationURI:         verificationURI,
+		VerificationURIComplete: verificationURIComplete,
+		ExpiresInSeconds:        int32(defaultDeviceAuthTTL / time.Second),
+		IntervalSeconds:         int32(defaultDeviceAuthInterval / time.Second),
+	}, nil
+}
+
+// ApproveDeviceAuth approves or denies a pending CLI device login from an
+// authenticated interactive organization member with DEVELOPER+ role. When
+// approving, it mints a revocable au_live_... API key, encrypts it with
+// ENCRYPTION_KEY for one-time retrieval by PollDeviceAuth, and updates both
+// rows atomically.
+func (s *AuthService) ApproveDeviceAuth(ctx context.Context, req ApproveDeviceAuthRequest) (ApproveDeviceAuthResult, error) {
+	orgID, err := parseUUID("org_id", req.OrgID)
+	if err != nil {
+		return ApproveDeviceAuthResult{}, err
+	}
+
+	approvedBy, err := parseUUID("approved_by", req.ApprovedBy)
+	if err != nil {
+		return ApproveDeviceAuthResult{}, err
+	}
+
+	userCode, err := normalizeDeviceUserCode(req.UserCode)
+	if err != nil {
+		return ApproveDeviceAuthResult{}, err
+	}
+
+	membership, err := s.repo.GetMembership(ctx, authsqlc.GetMembershipParams{
+		OrgID:  orgID,
+		UserID: approvedBy,
+	})
+	if err != nil {
+		if db.IsNotFound(err) {
+			return ApproveDeviceAuthResult{}, forbiddenError("user is not a member of this organization")
+		}
+
+		return ApproveDeviceAuthResult{}, fmt.Errorf("verify organization membership: %w", err)
+	}
+
+	switch strings.ToUpper(strings.TrimSpace(membership.Role)) {
+	case RoleDeveloper, RoleAdmin, RoleOwner:
+	default:
+		return ApproveDeviceAuthResult{}, forbiddenError(fmt.Sprintf("role %q is not authorized to approve cli logins", membership.Role))
+	}
+
+	now := time.Now().UTC()
+
+	if !req.Approve {
+		var deniedID pgtype.UUID
+		err := s.repo.InTx(ctx, func(q authsqlc.Querier) error {
+			row, txErr := q.GetDeviceAuthCodeByUserCodeForUpdate(ctx, userCode)
+			if txErr != nil {
+				if db.IsNotFound(txErr) {
+					return notFoundError("invalid or expired device code")
+				}
+
+				return fmt.Errorf("get device auth code: %w", txErr)
+			}
+
+			if row.Status != DeviceAuthStatusPending {
+				return conflictError("device code has already been processed")
+			}
+			if !row.ExpiresAt.Valid || !row.ExpiresAt.Time.After(now) {
+				return validationError("device code has expired")
+			}
+
+			updated, txErr := q.DenyDeviceAuthCode(ctx, authsqlc.DenyDeviceAuthCodeParams{
+				ID:         row.ID,
+				OrgID:      orgID,
+				ApprovedBy: approvedBy,
+			})
+			if txErr != nil {
+				if db.IsNotFound(txErr) {
+					return conflictError("device code is no longer pending")
+				}
+
+				return fmt.Errorf("deny device auth code: %w", txErr)
+			}
+
+			deniedID = updated.ID
+			return nil
+		})
+		if err != nil {
+			return ApproveDeviceAuthResult{}, err
+		}
+
+		slog.InfoContext(ctx, "device auth denied",
+			slog.String("device_auth_id", formatUUID(deniedID)),
+			slog.String("org_id", formatUUID(orgID)),
+			slog.String("approved_by", formatUUID(approvedBy)),
+		)
+
+		return ApproveDeviceAuthResult{Status: DeviceAuthStatusDenied}, nil
+	}
+
+	if len(s.encryptionKey) != secretbox.KeySize {
+		return ApproveDeviceAuthResult{}, apperr.New(http.StatusServiceUnavailable, "device-code login is unavailable: encryption key is not configured", nil)
+	}
+
+	rawScopes := req.Scopes
+	if len(rawScopes) == 0 {
+		rawScopes = []string{ScopeProxyWrite, ScopeRunsRead, ScopeRunsRollback}
+	}
+	scopes, err := normalizeAndValidateScopes(rawScopes)
+	if err != nil {
+		return ApproveDeviceAuthResult{}, err
+	}
+
+	userRow, err := s.repo.GetUserByID(ctx, approvedBy)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return ApproveDeviceAuthResult{}, notFoundError("user not found")
+		}
+
+		return ApproveDeviceAuthResult{}, fmt.Errorf("get approving user: %w", err)
+	}
+
+	if s.cfg.RequireVerifiedEmailForKeys && !userRow.EmailVerifiedAt.Valid {
+		return ApproveDeviceAuthResult{}, forbiddenError("verified email is required to create api keys")
+	}
+
+	if err := s.authorizeAPIKeyScopes(membership.Role, scopes); err != nil {
+		return ApproveDeviceAuthResult{}, err
+	}
+
+	keyID, err := newUUID()
+	if err != nil {
+		return ApproveDeviceAuthResult{}, err
+	}
+
+	plaintextKey, keyPrefix, keyHash, err := generateAPIKey()
+	if err != nil {
+		return ApproveDeviceAuthResult{}, fmt.Errorf("generate api key: %w", err)
+	}
+
+	encryptedKey, err := secretbox.Encrypt(s.encryptionKey, []byte(plaintextKey))
+	if err != nil {
+		return ApproveDeviceAuthResult{}, fmt.Errorf("encrypt device auth api key: %w", err)
+	}
+
+	var deviceAuthID pgtype.UUID
+
+	err = s.repo.InTx(ctx, func(q authsqlc.Querier) error {
+		row, txErr := q.GetDeviceAuthCodeByUserCodeForUpdate(ctx, userCode)
+		if txErr != nil {
+			if db.IsNotFound(txErr) {
+				return notFoundError("invalid or expired device code")
+			}
+
+			return fmt.Errorf("get device auth code: %w", txErr)
+		}
+
+		if row.Status != DeviceAuthStatusPending {
+			return conflictError("device code has already been processed")
+		}
+		if !row.ExpiresAt.Valid || !row.ExpiresAt.Time.After(now) {
+			return validationError("device code has expired")
+		}
+
+		keyName := strings.TrimSpace(req.KeyName)
+		if keyName == "" {
+			keyName = "CLI (" + row.ClientName + ")"
+		}
+
+		if _, txErr = q.CreateAPIKey(ctx, authsqlc.CreateAPIKeyParams{
+			ID:        keyID,
+			OrgID:     orgID,
+			CreatedBy: approvedBy,
+			Name:      keyName,
+			KeyPrefix: keyPrefix,
+			KeyHash:   keyHash,
+			Scopes:    scopes,
+		}); txErr != nil {
+			if db.IsForeignKeyViolation(txErr) {
+				return notFoundError("organization not found")
+			}
+
+			return fmt.Errorf("create device auth api key: %w", txErr)
+		}
+
+		updated, txErr := q.ApproveDeviceAuthCode(ctx, authsqlc.ApproveDeviceAuthCodeParams{
+			ID:              row.ID,
+			OrgID:           orgID,
+			ApprovedBy:      approvedBy,
+			ApiKeyID:        keyID,
+			EncryptedApiKey: encryptedKey,
+		})
+		if txErr != nil {
+			if db.IsNotFound(txErr) {
+				return conflictError("device code is no longer pending")
+			}
+
+			return fmt.Errorf("approve device auth code: %w", txErr)
+		}
+
+		deviceAuthID = updated.ID
+		return nil
+	})
+	if err != nil {
+		return ApproveDeviceAuthResult{}, err
+	}
+
+	slog.InfoContext(ctx, "device auth approved",
+		slog.String("device_auth_id", formatUUID(deviceAuthID)),
+		slog.String("org_id", formatUUID(orgID)),
+		slog.String("approved_by", formatUUID(approvedBy)),
+		slog.String("api_key_id", formatUUID(keyID)),
+		slog.String("key_prefix", keyPrefix),
+	)
+
+	return ApproveDeviceAuthResult{
+		Status:    DeviceAuthStatusApproved,
+		APIKeyID:  formatUUID(keyID),
+		KeyPrefix: keyPrefix,
+	}, nil
+}
+
+// PollDeviceAuth checks the status of a pending CLI device login. On approval,
+// it atomically marks the code CONSUMED, clears encrypted_api_key to NULL, and
+// returns the decrypted API key exactly once. Subsequent polls return EXPIRED.
+func (s *AuthService) PollDeviceAuth(ctx context.Context, deviceCode string) (PollDeviceAuthResult, error) {
+	rawCode := strings.TrimSpace(deviceCode)
+	if rawCode == "" {
+		return PollDeviceAuthResult{}, validationError("device_code is required")
+	}
+
+	codeHash := sha256Hex(rawCode)
+	now := time.Now().UTC()
+
+	var (
+		res          PollDeviceAuthResult
+		deviceAuthID string
+		consumed     bool
+	)
+
+	err := s.repo.InTx(ctx, func(q authsqlc.Querier) error {
+		row, txErr := q.GetDeviceAuthCodeByHashForUpdate(ctx, codeHash)
+		if txErr != nil {
+			if db.IsNotFound(txErr) {
+				res = PollDeviceAuthResult{Status: DeviceAuthStatusExpired}
+				return nil
+			}
+
+			return fmt.Errorf("get device auth code: %w", txErr)
+		}
+
+		deviceAuthID = formatUUID(row.ID)
+
+		switch row.Status {
+		case DeviceAuthStatusPending:
+			if !row.ExpiresAt.Valid || !row.ExpiresAt.Time.After(now) {
+				if _, expErr := q.ExpireDeviceAuthCode(ctx, row.ID); expErr != nil {
+					return fmt.Errorf("expire device auth code: %w", expErr)
+				}
+				res = PollDeviceAuthResult{Status: DeviceAuthStatusExpired}
+				return nil
+			}
+
+			res = PollDeviceAuthResult{Status: DeviceAuthStatusPending}
+			return nil
+
+		case DeviceAuthStatusDenied:
+			res = PollDeviceAuthResult{Status: DeviceAuthStatusDenied}
+			return nil
+
+		case DeviceAuthStatusConsumed, DeviceAuthStatusExpired:
+			res = PollDeviceAuthResult{Status: DeviceAuthStatusExpired}
+			return nil
+
+		case DeviceAuthStatusApproved:
+			if !row.ExpiresAt.Valid || !row.ExpiresAt.Time.After(now) {
+				if _, expErr := q.ExpireDeviceAuthCode(ctx, row.ID); expErr != nil {
+					return fmt.Errorf("expire device auth code: %w", expErr)
+				}
+				res = PollDeviceAuthResult{Status: DeviceAuthStatusExpired}
+				return nil
+			}
+
+			if len(row.EncryptedApiKey) == 0 {
+				res = PollDeviceAuthResult{Status: DeviceAuthStatusExpired}
+				return nil
+			}
+
+			if len(s.encryptionKey) != secretbox.KeySize {
+				return apperr.New(http.StatusServiceUnavailable, "device-code login is unavailable: encryption key is not configured", nil)
+			}
+
+			plaintext, decErr := secretbox.Decrypt(s.encryptionKey, row.EncryptedApiKey)
+			if decErr != nil {
+				return fmt.Errorf("decrypt device auth api key: %w", decErr)
+			}
+
+			affected, consErr := q.ConsumeDeviceAuthCode(ctx, row.ID)
+			if consErr != nil {
+				return fmt.Errorf("consume device auth code: %w", consErr)
+			}
+			if affected == 0 {
+				res = PollDeviceAuthResult{Status: DeviceAuthStatusExpired}
+				return nil
+			}
+
+			var keyPrefix string
+			if row.ApiKeyID.Valid && row.OrgID.Valid {
+				apiKeyRow, keyErr := q.GetAPIKeyByIDAndOrg(ctx, authsqlc.GetAPIKeyByIDAndOrgParams{
+					ID:    row.ApiKeyID,
+					OrgID: row.OrgID,
+				})
+				if keyErr == nil {
+					keyPrefix = apiKeyRow.KeyPrefix
+				} else if !db.IsNotFound(keyErr) {
+					return fmt.Errorf("lookup device auth api key metadata: %w", keyErr)
+				}
+			}
+
+			consumed = true
+			res = PollDeviceAuthResult{
+				Status:    DeviceAuthStatusApproved,
+				APIKey:    string(plaintext),
+				OrgID:     formatUUID(row.OrgID),
+				KeyPrefix: keyPrefix,
+			}
+			return nil
+
+		default:
+			res = PollDeviceAuthResult{Status: DeviceAuthStatusExpired}
+			return nil
+		}
+	})
+	if err != nil {
+		return PollDeviceAuthResult{}, err
+	}
+
+	if consumed {
+		slog.InfoContext(ctx, "device auth consumed",
+			slog.String("device_auth_id", deviceAuthID),
+			slog.String("org_id", res.OrgID),
+			slog.String("key_prefix", res.KeyPrefix),
+		)
+	}
+
+	return res, nil
+}
+
 // AuthenticateBearer validates a bearer token (either an au_live_... API key
 // or an access JWT) and resolves the resulting AuthPrincipal. When
 // requestedOrgID is non-empty, API keys must belong to that organization and
@@ -2718,6 +3201,56 @@ func randomBase62(length int) (string, error) {
 	}
 
 	return string(out), nil
+}
+
+func generateDeviceUserCode() (string, error) {
+	alphabetLen := len(deviceUserCodeAlphabet)
+	limit := (256 / alphabetLen) * alphabetLen
+	out := make([]byte, 0, deviceUserCodeLen)
+	buf := make([]byte, deviceUserCodeLen*2)
+
+	for len(out) < deviceUserCodeLen {
+		if _, err := rand.Read(buf); err != nil {
+			return "", fmt.Errorf("read random bytes: %w", err)
+		}
+
+		for _, b := range buf {
+			if int(b) >= limit {
+				continue
+			}
+
+			out = append(out, deviceUserCodeAlphabet[int(b)%alphabetLen])
+			if len(out) == deviceUserCodeLen {
+				break
+			}
+		}
+	}
+
+	return string(out[:4]) + "-" + string(out[4:]), nil
+}
+
+func normalizeDeviceUserCode(raw string) (string, error) {
+	upper := strings.ToUpper(strings.TrimSpace(raw))
+	var cleaned strings.Builder
+	cleaned.Grow(deviceUserCodeLen)
+
+	for i := range len(upper) {
+		ch := upper[i]
+		if ch == '-' || ch == ' ' {
+			continue
+		}
+		if !strings.ContainsRune(deviceUserCodeAlphabet, rune(ch)) {
+			return "", validationError("invalid user_code format")
+		}
+		cleaned.WriteByte(ch)
+	}
+
+	code := cleaned.String()
+	if len(code) != deviceUserCodeLen {
+		return "", validationError("invalid user_code format")
+	}
+
+	return code[:4] + "-" + code[4:], nil
 }
 
 func generateTokenAndHash() (raw, hash string, err error) {
