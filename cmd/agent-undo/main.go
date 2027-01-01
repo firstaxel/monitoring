@@ -35,6 +35,13 @@ const (
 	defaultInitPolicyPath = "./policy.json"
 )
 
+// Build metadata injected at release time via GoReleaser ldflags.
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
+
 func main() {
 	// Configure stderr logging before loading config or emitting any log line
 	// so os.Stdout stays strictly reserved for MCP JSON-RPC frames and CLI output.
@@ -65,7 +72,8 @@ func printUsage(w io.Writer, prog string) {
   %s runs [--limit N] [--offset N] [--tenant <uuid>] [--db <path>]
   %s inspect <run_id> [--tenant <uuid>] [--db <path>]
   %s rollback <run_id> [--to-seq N] [--tenant <uuid>] [--policy <path>] [--db <path>]
-`, prog, prog, prog, prog, prog)
+  %s version
+`, prog, prog, prog, prog, prog, prog)
 }
 
 // run dispatches the requested CLI subcommand with signal-aware cancellation.
@@ -82,6 +90,10 @@ func run(prog string, args []string) error {
 	switch subcmd {
 	case "help", "-h", "--help":
 		printUsage(os.Stderr, prog)
+
+		return nil
+	case "version", "-v", "--version":
+		_, _ = fmt.Fprintf(os.Stdout, "%s %s (commit %s, built %s)\n", prog, version, commit, date)
 
 		return nil
 	case "init":
