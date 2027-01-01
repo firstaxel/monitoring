@@ -83,21 +83,30 @@ Easy zero-friction local adoption drives bottom-up developer trust and team upgr
 
 ## 6. System Design
 
-### 6.1 Three-Binary & Package Architecture
+### 6.1 Strict 1-Binary-Per-DB & Gateway Architecture
 
 ```text
 cmd/
-  agent-undo/             # OSS CLI & Stdio MCP proxy (SQLite local | --server Connect-Go | direct Postgres; + init)
-  monitoring/             # Control-plane Connect-Go API server + Stripe webhook HTTP endpoint + auto-migrate
+  agent-undo/             # OSS CLI & Stdio MCP proxy (SQLite local | --server / agent-undo login | direct Postgres; + init)
+  gateway/                # Lightweight frontend-secure Go API gateway (ONLY public port; CORS, security headers, HttpOnly refresh cookie, IP/org rate limits, auth+RBAC, HMAC internal principal signing, streaming-safe proxy)
+  auth/                   # AuthService binary (owns auth_db exclusively; + internal AuthenticateBearer & CLI device-code auth)
+  policy/                 # PolicyService binary (owns policy_db exclusively)
+  journal/                # RunService + IngestService binary (owns journal_db exclusively; calls cmd/policy & optional cmd/billing over internal Connect-Go RPCs)
+  notification/           # NotificationService binary (owns notification_db exclusively)
+  billing/                # Optional BillingService + POST /webhooks/stripe binary (owns billing_db exclusively; omitted in OSS mode)
   worker/                 # NATS JetStream background worker (email, webhooks/Slack, Stripe metering, retention cron)
+
+scripts/
+  install-cli.sh          # One-command CLI installer (curl -fsSL <url>/install-cli.sh | sh) with SHA-256 checksum verification
+  install-server.sh       # One-command self-host stack deployer (curl -fsSL <url>/install-server.sh | sh) generating secrets & booting the split stack
 
 proto/
   policy/v1/              # Existing PolicyService (unchanged)
   journal/v1/             # Existing RunService (unchanged)
-  ingest/v1/              # NEW: IngestService (remote agent-undo proxy -> monitoring server)
-  auth/v1/                # NEW: AuthService (signup, login, OAuth, orgs, members, RBAC, API keys)
+  ingest/v1/              # NEW: IngestService (remote agent-undo proxy -> gateway -> cmd/journal)
+  auth/v1/                # NEW: AuthService (signup, login, OAuth, device-code CLI login, orgs, members, RBAC, API keys, internal token verification)
   notification/v1/        # NEW: NotificationService (channels, alert rules, delivery history, test send)
-  billing/v1/             # NEW: BillingService (plans, subscription, usage summary, Stripe checkout/portal)
+  billing/v1/             # NEW: BillingService (plans, subscription, usage summary, Stripe checkout/portal, internal quota check)
   approval/v1/            # NEW (Wave 3): ApprovalService (human-in-the-loop pause/approve/deny)
 
 pkg/
@@ -106,10 +115,11 @@ pkg/
     sqlite/               # Wave 1: Pure-Go SQLite implementation of PolicyRepository + JournalRepository
     policy/               # Existing policy_db
     journal/              # Existing journal_db
-    auth/                 # Wave 2: auth_db (users, orgs, memberships, sessions, api_keys, oauth_accounts)
+    auth/                 # Wave 2: auth_db (users, orgs, memberships, sessions, api_keys, oauth_accounts, device_auth_codes)
     notification/         # Wave 2: notification_db (channels, alert_rules, deliveries)
     billing/              # Wave 2: billing_db (plans, subscriptions, usage_buckets, stripe_events)
     approval/             # Wave 3: approval_db (approval_requests, approval_decisions)
+  gateway/                # Lightweight reverse proxy, security headers, strict CORS, HttpOnly refresh cookie + Origin/CSRF, streaming proxy, signed internal principal forwarding
   events/                 # EventBus interface + NATS JetStream impl + in-process fallback impl
   email/                  # EmailSender interface + SMTP (Mailpit/generic) + Resend/SES provider
   notify/                 # Slack, Discord, PagerDuty, HMAC-SHA256 generic webhook dispatchers
@@ -117,9 +127,26 @@ pkg/
   ratelimit/              # Limiter interface + Redis sliding-window limiter + in-memory fallback
   telemetry/              # OpenTelemetry tracing (OTLP/Jaeger) + Prometheus /metrics endpoint
   middleware/
-    auth.go               # Connect-Go interceptor: validates JWT or Bearer au_... API key, injects AuthContext
-    ratelimit.go          # Per-tenant / per-API-key rate limiter
+    auth.go               # Connect-Go interceptor: validates JWT or Bearer au_... API key, injects AuthContext, RBAC table
+    internal_auth.go      # Zero-trust HMAC-SHA256 signed X-Internal-Principal + timestamp verification for private backend binaries
+    ratelimit.go          # Per-tenant / per-API-key / per-IP rate limiter
 ```
+
+#### Zero-Trust Gateway & Frontend Security Contract
+- **Network isolation:** Only `cmd/gateway` publishes a host port (`:8080`). All domain binaries (`cmd/auth`, `cmd/policy`, `cmd/journal`, `cmd/notification`, `cmd/billing`) listen strictly on the private container network and reject any request missing a valid `INTERNAL_AUTH_SECRET` HMAC-SHA256 signature within ±30s timestamp skew (`middleware.InternalAuthInterceptor`). `cmd/gateway` strips all client-supplied `X-Internal-*` headers before routing.
+- **Browser & Connect-Web security:**
+  - Strict `CORS_ALLOWED_ORIGINS` allowlist (never `*` with credentials), exposing `Connect-*`, `X-Request-ID`, `Retry-After`, and `X-Org-ID`.
+  - Security headers on every response: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and `Strict-Transport-Security` over HTTPS / `X-Forwarded-Proto: https`.
+  - **Dual refresh-token transport:** For browser clients (`X-Auth-Cookie-Mode: 1` or allowed `Origin` + cookie mode), `cmd/gateway` intercepts `Register`/`Login`/`OAuthCallback`/`RefreshToken` responses to set `Set-Cookie: au_refresh=<token>; HttpOnly; Secure; SameSite=Lax; Path=/auth.v1.AuthService/; Max-Age=2592000` and strip `refresh_token` from the JSON response body; on `RefreshToken`/`Logout`, `cmd/gateway` validates `Origin` against `CORS_ALLOWED_ORIGINS` before injecting the cookie token (and clears it on `Logout`). CLI/native clients omit cookie mode and use JSON tokens or `au_live_...` API keys.
+  - Stricter per-IP brute-force rate limiting on public auth RPCs (`Login`, `Register`, `RefreshToken`, `OAuthCallback`, `StartDeviceAuth`) using `TRUSTED_PROXIES`-aware client IP extraction, plus per-org/per-key rate limits on authenticated RPCs.
+  - Streaming-safe reverse proxy (`FlushInterval: -1`, `http.NewResponseController` clearing `WriteTimeout`) for Connect-Web `RunService.WatchRun` and future `ApprovalService.RequestAndWatchApproval`.
+  - Raw-body passthrough for `POST /webhooks/stripe` -> `cmd/billing` (only when `BILLING_SERVICE_URL` is configured).
+
+#### Developer CLI Cloud/Self-Host Login (`agent-undo login`)
+- Adds RFC 8628-inspired device-code RPCs to `AuthService` (`StartDeviceAuth`, `ApproveDeviceAuth`, `PollDeviceAuth`) backed by `device_auth_codes` in `auth_db`.
+- `agent-undo login [--server <url>] [--api-key <key>]` runs browser/device approval against the web frontend (or validates & saves a provided API key), mints a revocable machine-scoped `au_live_...` API key (`proxy:write`, `runs:read`, `runs:rollback`), and persists `{server_url, org_id, api_key}` to `~/.config/agent-undo/config.json` (`0600`).
+- `agent-undo logout` revokes/removes local credentials; `agent-undo whoami` displays current server/org mode.
+- CLI storage resolution priority: `--local` (force SQLite) → CLI flags (`--server`/`--api-key`) → env vars (`AGENT_UNDO_SERVER_URL`/`AGENT_UNDO_API_KEY`) → `~/.config/agent-undo/config.json` → direct Postgres env → local SQLite default.
 
 ---
 
