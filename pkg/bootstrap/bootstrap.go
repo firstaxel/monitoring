@@ -30,6 +30,7 @@ type Config struct {
 	CORSAllowedOrigins string        `env:"CORS_ALLOWED_ORIGINS"`
 	TargetDatabaseURL  string        `env:"TARGET_DATABASE_URL"`
 	PolicyFile         string        `env:"POLICY_FILE"`
+	AgentUndoDBPath    string        `env:"AGENT_UNDO_DB_PATH"`
 	Port               string        `env:"PORT,default=8080"`
 	ReadTimeout        time.Duration `env:"READ_TIMEOUT,default=10s"`
 	WriteTimeout       time.Duration `env:"WRITE_TIMEOUT,default=10s"`

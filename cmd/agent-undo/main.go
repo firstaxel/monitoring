@@ -21,15 +21,18 @@ import (
 
 	"github.com/firstaxel/monitoring/pkg/bootstrap"
 	policydb "github.com/firstaxel/monitoring/pkg/db/policy"
+	"github.com/firstaxel/monitoring/pkg/db/sqlite"
 	"github.com/firstaxel/monitoring/pkg/env"
 	"github.com/firstaxel/monitoring/pkg/log"
 	"github.com/firstaxel/monitoring/pkg/mcp"
+	"github.com/firstaxel/monitoring/pkg/policy"
 	"github.com/firstaxel/monitoring/pkg/service"
 )
 
 const (
-	defaultCLIRunsLimit = 20
-	maxSummaryRunes     = 140
+	defaultCLIRunsLimit   = 20
+	maxSummaryRunes       = 140
+	defaultInitPolicyPath = "./policy.json"
 )
 
 func main() {
@@ -57,11 +60,12 @@ func programName() string {
 
 func printUsage(w io.Writer, prog string) {
 	_, _ = fmt.Fprintf(w, `Usage:
-  %s proxy --target "<cmd> <args>" [--dry-run] [--policy <path>] [--client <name>]
-  %s runs [--limit N] [--offset N] [--tenant <uuid>]
-  %s inspect <run_id> [--tenant <uuid>]
-  %s rollback <run_id> [--to-seq N] [--tenant <uuid>] [--policy <path>]
-`, prog, prog, prog, prog)
+  %s init [--policy <path>]
+  %s proxy --target "<cmd> <args>" [--dry-run] [--policy <path>] [--client <name>] [--db <path>]
+  %s runs [--limit N] [--offset N] [--tenant <uuid>] [--db <path>]
+  %s inspect <run_id> [--tenant <uuid>] [--db <path>]
+  %s rollback <run_id> [--to-seq N] [--tenant <uuid>] [--policy <path>] [--db <path>]
+`, prog, prog, prog, prog, prog)
 }
 
 // run dispatches the requested CLI subcommand with signal-aware cancellation.
@@ -80,6 +84,8 @@ func run(prog string, args []string) error {
 		printUsage(os.Stderr, prog)
 
 		return nil
+	case "init":
+		return runInit(subArgs)
 	case "proxy", "runs", "inspect", "rollback":
 	default:
 		printUsage(os.Stderr, prog)
@@ -115,6 +121,224 @@ func run(prog string, args []string) error {
 	}
 }
 
+func runInit(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+
+	var policyPath string
+
+	fs.StringVar(&policyPath, "policy", defaultInitPolicyPath, "path to write starter fail-closed policy JSON")
+
+	reordered := reorderFlagsFirst(args, map[string]bool{
+		"policy": true,
+	})
+
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+
+	if fs.NArg() > 0 {
+		return fmt.Errorf("init takes no positional arguments, got %q", strings.Join(fs.Args(), " "))
+	}
+
+	trimmedPolicyPath := strings.TrimSpace(policyPath)
+	if trimmedPolicyPath == "" {
+		return errors.New("init requires a non-empty --policy path")
+	}
+
+	targetPath, err := expandHomePath(trimmedPolicyPath)
+	if err != nil {
+		return err
+	}
+
+	starterBytes, err := starterPolicyJSON()
+	if err != nil {
+		return err
+	}
+
+	created, err := writePolicyIfAbsent(targetPath, starterBytes)
+	if err != nil {
+		return err
+	}
+
+	if created {
+		_, _ = fmt.Fprintf(os.Stdout, "Created starter fail-closed policy at %s.\n\n", targetPath)
+	} else {
+		_, _ = fmt.Fprintf(os.Stdout, "Policy file already exists at %s (leaving untouched).\n\n", targetPath)
+	}
+
+	return printMCPConfigSnippets(os.Stdout, targetPath)
+}
+
+func starterPolicyJSON() ([]byte, error) {
+	cfg := policy.Config{
+		DefaultClassification: policy.Irreversible,
+		Rules: []policy.Rule{
+			{
+				Pattern:        "get_*",
+				Classification: policy.ReadOnly,
+				Reason:         "read-only lookup",
+			},
+			{
+				Pattern:        "list_*",
+				Classification: policy.ReadOnly,
+				Reason:         "read-only listing",
+			},
+			{
+				Pattern:        "read_*",
+				Classification: policy.ReadOnly,
+				Reason:         "read-only file or resource access",
+			},
+			{
+				Pattern:        "write_file",
+				Classification: policy.Reversible,
+				Reason:         "file contents are snapshotted before write",
+			},
+			{
+				Pattern:        "edit_file",
+				Classification: policy.Reversible,
+				Reason:         "file contents are snapshotted before edit",
+			},
+			{
+				Pattern:        "delete_file",
+				Classification: policy.Reversible,
+				Reason:         "file contents are snapshotted before delete",
+			},
+			{
+				Pattern:        "move_file",
+				Classification: policy.Reversible,
+				Reason:         "source and destination paths are snapshotted before move",
+			},
+		},
+		Filesystem: policy.FilesystemConfig{
+			Enabled:      true,
+			AllowedRoots: []string{"."},
+			ToolPatterns: []string{"write_file", "edit_file", "delete_file", "move_file", "read_file"},
+		},
+	}
+
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal starter policy: %w", err)
+	}
+
+	data = append(data, '\n')
+
+	if _, err := policy.Parse(data); err != nil {
+		return nil, fmt.Errorf("validate starter policy: %w", err)
+	}
+
+	return data, nil
+}
+
+func writePolicyIfAbsent(targetPath string, content []byte) (bool, error) {
+	if _, err := os.Stat(targetPath); err == nil {
+		return false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("check policy file %q: %w", targetPath, err)
+	}
+
+	dir := filepath.Dir(targetPath)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return false, fmt.Errorf("create policy directory %q: %w", dir, err)
+		}
+	}
+
+	f, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+
+		return false, fmt.Errorf("create policy file %q: %w", targetPath, err)
+	}
+
+	if _, writeErr := f.Write(content); writeErr != nil {
+		_ = f.Close()
+
+		return false, fmt.Errorf("write policy file %q: %w", targetPath, writeErr)
+	}
+
+	if closeErr := f.Close(); closeErr != nil {
+		return false, fmt.Errorf("close policy file %q: %w", targetPath, closeErr)
+	}
+
+	return true, nil
+}
+
+func printMCPConfigSnippets(w io.Writer, policyPath string) error {
+	resolvedPolicyPath := policyPath
+	if abs, err := filepath.Abs(policyPath); err == nil {
+		resolvedPolicyPath = abs
+	}
+
+	type mcpServerEntry struct {
+		Command string   `json:"command"`
+		Args    []string `json:"args"`
+	}
+
+	type mcpConfigDoc struct {
+		MCPServers map[string]mcpServerEntry `json:"mcpServers"`
+	}
+
+	clients := []struct {
+		label      string
+		configHint string
+		clientName string
+		policyArg  string
+	}{
+		{
+			label:      "Claude Code",
+			configHint: ".mcp.json (project root)",
+			clientName: "claude-code",
+			policyArg:  policyPath,
+		},
+		{
+			label:      "Claude Desktop",
+			configHint: "claude_desktop_config.json",
+			clientName: "claude-desktop",
+			policyArg:  resolvedPolicyPath,
+		},
+		{
+			label:      "Cursor",
+			configHint: ".cursor/mcp.json",
+			clientName: "cursor",
+			policyArg:  resolvedPolicyPath,
+		},
+	}
+
+	for i, c := range clients {
+		doc := mcpConfigDoc{
+			MCPServers: map[string]mcpServerEntry{
+				"filesystem": {
+					Command: "agent-undo",
+					Args: []string{
+						"proxy",
+						"--client", c.clientName,
+						"--policy", c.policyArg,
+						"--",
+						"npx", "-y", "@modelcontextprotocol/server-filesystem", ".",
+					},
+				},
+			},
+		}
+
+		encoded, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			return fmt.Errorf("encode %s MCP config: %w", c.label, err)
+		}
+
+		if i > 0 {
+			_, _ = fmt.Fprintln(w)
+		}
+
+		_, _ = fmt.Fprintf(w, "%s (%s):\n%s\n", c.label, c.configHint, encoded)
+	}
+
+	return nil
+}
+
 func runProxy(ctx context.Context, config *bootstrap.Config, args []string) error {
 	fs := flag.NewFlagSet("proxy", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -124,12 +348,14 @@ func runProxy(ctx context.Context, config *bootstrap.Config, args []string) erro
 		dryRun     bool
 		policyPath string
 		clientName string
+		dbPath     string
 	)
 
 	fs.StringVar(&target, "target", "", `target MCP server command (e.g. "npx -y @modelcontextprotocol/server-filesystem /tmp")`)
 	fs.BoolVar(&dryRun, "dry-run", false, "intercept and snapshot reversible tool calls without forwarding them")
 	fs.StringVar(&policyPath, "policy", "", "path to JSON policy configuration file (overrides POLICY_FILE)")
 	fs.StringVar(&clientName, "client", "", "override MCP client name recorded on the run")
+	fs.StringVar(&dbPath, "db", "", "path to local SQLite database file (overrides AGENT_UNDO_DB_PATH)")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -149,12 +375,11 @@ func runProxy(ctx context.Context, config *bootstrap.Config, args []string) erro
 		return fmt.Errorf("proxy cannot combine --target with extra positional arguments %q", strings.Join(fs.Args(), " "))
 	}
 
-	policyDB, journalDB, err := bootstrap.ConnectDualDBs(ctx, config)
+	policyRepo, journalRepo, closeDBs, err := openProxyBackends(ctx, config, dbPath)
 	if err != nil {
 		return err
 	}
-	defer policyDB.Close()
-	defer journalDB.Close()
+	defer closeDBs()
 
 	effectivePolicyPath := strings.TrimSpace(policyPath)
 	if effectivePolicyPath == "" {
@@ -172,8 +397,8 @@ func runProxy(ctx context.Context, config *bootstrap.Config, args []string) erro
 	}
 	defer closeAdapters()
 
-	policySvc := service.NewPolicyService(policyDB, startupEngine, registry)
-	journalSvc := service.NewJournalService(journalDB, policySvc, registry)
+	policySvc := service.NewPolicyService(policyRepo, startupEngine, registry)
+	journalSvc := service.NewJournalService(journalRepo, policySvc, registry)
 
 	proxy := mcp.NewProxy(journalSvc, mcp.ProxyConfig{
 		TenantID:      config.DefaultTenantID,
@@ -207,16 +432,19 @@ func runListRuns(ctx context.Context, config *bootstrap.Config, args []string) e
 		limit    int
 		offset   int
 		tenantID string
+		dbPath   string
 	)
 
 	fs.IntVar(&limit, "limit", defaultCLIRunsLimit, "maximum number of runs to display")
 	fs.IntVar(&offset, "offset", 0, "pagination offset")
 	fs.StringVar(&tenantID, "tenant", config.DefaultTenantID, "tenant UUID")
+	fs.StringVar(&dbPath, "db", "", "path to local SQLite database file (overrides AGENT_UNDO_DB_PATH)")
 
 	reordered := reorderFlagsFirst(args, map[string]bool{
 		"limit":  true,
 		"offset": true,
 		"tenant": true,
+		"db":     true,
 	})
 
 	if err := fs.Parse(reordered); err != nil {
@@ -237,13 +465,13 @@ func runListRuns(ctx context.Context, config *bootstrap.Config, args []string) e
 		return err
 	}
 
-	journalDB, err := bootstrap.ConnectJournalDB(ctx, config)
+	journalRepo, closeDB, err := openJournalBackend(ctx, config, dbPath)
 	if err != nil {
 		return err
 	}
-	defer journalDB.Close()
+	defer closeDB()
 
-	journalSvc := service.NewJournalService(journalDB, nil, nil)
+	journalSvc := service.NewJournalService(journalRepo, nil, nil)
 
 	runs, err := journalSvc.ListRuns(ctx, tenantID, limit32, offset32)
 	if err != nil {
@@ -281,12 +509,17 @@ func runInspect(ctx context.Context, prog string, config *bootstrap.Config, args
 	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 
-	var tenantID string
+	var (
+		tenantID string
+		dbPath   string
+	)
 
 	fs.StringVar(&tenantID, "tenant", config.DefaultTenantID, "tenant UUID")
+	fs.StringVar(&dbPath, "db", "", "path to local SQLite database file (overrides AGENT_UNDO_DB_PATH)")
 
 	reordered := reorderFlagsFirst(args, map[string]bool{
 		"tenant": true,
+		"db":     true,
 	})
 
 	if err := fs.Parse(reordered); err != nil {
@@ -294,18 +527,18 @@ func runInspect(ctx context.Context, prog string, config *bootstrap.Config, args
 	}
 
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: %s inspect <run_id> [--tenant <uuid>]", prog)
+		return fmt.Errorf("usage: %s inspect <run_id> [--tenant <uuid>] [--db <path>]", prog)
 	}
 
 	runID := strings.TrimSpace(fs.Arg(0))
 
-	journalDB, err := bootstrap.ConnectJournalDB(ctx, config)
+	journalRepo, closeDB, err := openJournalBackend(ctx, config, dbPath)
 	if err != nil {
 		return err
 	}
-	defer journalDB.Close()
+	defer closeDB()
 
-	journalSvc := service.NewJournalService(journalDB, nil, nil)
+	journalSvc := service.NewJournalService(journalRepo, nil, nil)
 
 	run, err := journalSvc.GetRun(ctx, tenantID, runID)
 	if err != nil {
@@ -375,16 +608,19 @@ func runRollback(ctx context.Context, prog string, config *bootstrap.Config, arg
 		toSeq      int
 		tenantID   string
 		policyPath string
+		dbPath     string
 	)
 
 	fs.IntVar(&toSeq, "to-seq", 0, "roll back actions strictly after this sequence number")
 	fs.StringVar(&tenantID, "tenant", config.DefaultTenantID, "tenant UUID")
 	fs.StringVar(&policyPath, "policy", "", "path to JSON policy configuration file (overrides POLICY_FILE)")
+	fs.StringVar(&dbPath, "db", "", "path to local SQLite database file (overrides AGENT_UNDO_DB_PATH)")
 
 	reordered := reorderFlagsFirst(args, map[string]bool{
 		"to-seq": true,
 		"tenant": true,
 		"policy": true,
+		"db":     true,
 	})
 
 	if err := fs.Parse(reordered); err != nil {
@@ -392,7 +628,7 @@ func runRollback(ctx context.Context, prog string, config *bootstrap.Config, arg
 	}
 
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: %s rollback <run_id> [--to-seq N] [--tenant <uuid>] [--policy <path>]", prog)
+		return fmt.Errorf("usage: %s rollback <run_id> [--to-seq N] [--tenant <uuid>] [--policy <path>] [--db <path>]", prog)
 	}
 
 	toSeqSet := false
@@ -413,11 +649,31 @@ func runRollback(ctx context.Context, prog string, config *bootstrap.Config, arg
 
 	runID := strings.TrimSpace(fs.Arg(0))
 
-	journalDB, err := bootstrap.ConnectJournalDB(ctx, config)
-	if err != nil {
-		return err
+	var (
+		journalRepo  service.JournalRepository
+		policyRepo   service.PolicyRepository
+		closeBackend func()
+	)
+
+	if shouldUseSQLite(dbPath, hasPostgresJournalConfig(config)) {
+		store, closeStore, openErr := openSQLiteStore(ctx, config, dbPath)
+		if openErr != nil {
+			return openErr
+		}
+
+		journalRepo = store.JournalRepository()
+		policyRepo = store.PolicyRepository()
+		closeBackend = closeStore
+	} else {
+		journalDB, openErr := bootstrap.ConnectJournalDB(ctx, config)
+		if openErr != nil {
+			return openErr
+		}
+
+		journalRepo = journalDB
+		closeBackend = journalDB.Close
 	}
-	defer journalDB.Close()
+	defer closeBackend()
 
 	effectivePolicyPath := strings.TrimSpace(policyPath)
 	if effectivePolicyPath == "" {
@@ -431,25 +687,21 @@ func runRollback(ctx context.Context, prog string, config *bootstrap.Config, arg
 
 	adapterCfg := startupEngine.Config()
 
-	// If no explicit --policy file was supplied and policy_db is configured,
-	// prefer the tenant's active stored policy so adapter roots/routes match.
-	if policyURL, urlErr := config.PolicyDatabaseURL(); strings.TrimSpace(policyPath) == "" && urlErr == nil {
-		policyDB, policyErr := policydb.New(ctx, policyURL)
-		if policyErr != nil {
-			slog.WarnContext(ctx, "could not connect to policy database for rollback; using startup policy",
-				slog.Any("error", policyErr),
-			)
-		} else {
-			defer policyDB.Close()
-
-			policySvc := service.NewPolicyService(policyDB, startupEngine, nil)
-			if activeEngine, activeErr := policySvc.ActiveEngine(ctx, tenantID); activeErr == nil && activeEngine != nil {
-				adapterCfg = activeEngine.Config()
-			} else if activeErr != nil {
-				slog.WarnContext(ctx, "could not load tenant policy for rollback; using startup policy",
-					slog.String("tenant_id", tenantID),
-					slog.Any("error", activeErr),
+	// If no explicit --policy file was supplied, prefer the tenant's active
+	// stored policy (from SQLite or policy_db) so adapter roots/routes match.
+	if strings.TrimSpace(policyPath) == "" {
+		if policyRepo != nil {
+			adapterCfg = resolveActivePolicyConfig(ctx, policyRepo, startupEngine, tenantID, adapterCfg)
+		} else if policyURL, urlErr := config.PolicyDatabaseURL(); urlErr == nil {
+			policyDB, policyErr := policydb.New(ctx, policyURL)
+			if policyErr != nil {
+				slog.WarnContext(ctx, "could not connect to policy database for rollback; using startup policy",
+					slog.Any("error", policyErr),
 				)
+			} else {
+				defer policyDB.Close()
+
+				adapterCfg = resolveActivePolicyConfig(ctx, policyDB, startupEngine, tenantID, adapterCfg)
 			}
 		}
 	}
@@ -460,7 +712,7 @@ func runRollback(ctx context.Context, prog string, config *bootstrap.Config, arg
 	}
 	defer closeAdapters()
 
-	journalSvc := service.NewJournalService(journalDB, nil, registry)
+	journalSvc := service.NewJournalService(journalRepo, nil, registry)
 
 	var result service.RollbackResult
 	if toSeqSet {
@@ -593,4 +845,143 @@ func truncateText(s string, maxLen int) string {
 	}
 
 	return string(runes[:maxLen-3]) + "..."
+}
+
+func hasPostgresJournalConfig(config *bootstrap.Config) bool {
+	return strings.TrimSpace(config.JournalDBURL) != "" || strings.TrimSpace(config.DatabaseURL) != ""
+}
+
+func hasPostgresProxyConfig(config *bootstrap.Config) bool {
+	return hasPostgresJournalConfig(config) || strings.TrimSpace(config.PolicyDBURL) != ""
+}
+
+func shouldUseSQLite(dbFlag string, postgresConfigured bool) bool {
+	return strings.TrimSpace(dbFlag) != "" || !postgresConfigured
+}
+
+func openProxyBackends(ctx context.Context, config *bootstrap.Config, dbFlag string) (service.PolicyRepository, service.JournalRepository, func(), error) {
+	if shouldUseSQLite(dbFlag, hasPostgresProxyConfig(config)) {
+		store, closeStore, err := openSQLiteStore(ctx, config, dbFlag)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+
+		return store.PolicyRepository(), store.JournalRepository(), closeStore, nil
+	}
+
+	policyDB, journalDB, err := bootstrap.ConnectDualDBs(ctx, config)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	return policyDB, journalDB, func() {
+		policyDB.Close()
+		journalDB.Close()
+	}, nil
+}
+
+func openJournalBackend(ctx context.Context, config *bootstrap.Config, dbFlag string) (service.JournalRepository, func(), error) {
+	if shouldUseSQLite(dbFlag, hasPostgresJournalConfig(config)) {
+		store, closeStore, err := openSQLiteStore(ctx, config, dbFlag)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		return store.JournalRepository(), closeStore, nil
+	}
+
+	journalDB, err := bootstrap.ConnectJournalDB(ctx, config)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return journalDB, journalDB.Close, nil
+}
+
+func openSQLiteStore(ctx context.Context, config *bootstrap.Config, dbFlag string) (*sqlite.Store, func(), error) {
+	resolvedPath, err := resolveSQLitePath(dbFlag, config.AgentUndoDBPath)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	store, err := sqlite.Open(ctx, resolvedPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open sqlite database %q: %w", resolvedPath, err)
+	}
+
+	slog.DebugContext(ctx, "opened sqlite store", slog.String("db_path", resolvedPath))
+
+	closeStore := func() {
+		if closeErr := store.Close(); closeErr != nil {
+			slog.WarnContext(ctx, "failed to close sqlite store",
+				slog.String("db_path", resolvedPath),
+				slog.Any("error", closeErr),
+			)
+		}
+	}
+
+	return store, closeStore, nil
+}
+
+func resolveSQLitePath(dbFlag, envPath string) (string, error) {
+	if candidate := strings.TrimSpace(dbFlag); candidate != "" {
+		return expandHomePath(candidate)
+	}
+
+	if candidate := strings.TrimSpace(envPath); candidate != "" {
+		return expandHomePath(candidate)
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory for default sqlite path: %w", err)
+	}
+
+	return filepath.Join(home, ".local", "share", "agent-undo", "undo.db"), nil
+}
+
+func expandHomePath(rawPath string) (string, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "~" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory: %w", err)
+		}
+
+		return home, nil
+	}
+
+	if strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory: %w", err)
+		}
+
+		return filepath.Join(home, trimmed[2:]), nil
+	}
+
+	return trimmed, nil
+}
+
+func resolveActivePolicyConfig(
+	ctx context.Context,
+	policyRepo service.PolicyRepository,
+	startupEngine *policy.Engine,
+	tenantID string,
+	fallbackCfg policy.Config,
+) policy.Config {
+	policySvc := service.NewPolicyService(policyRepo, startupEngine, nil)
+	activeEngine, activeErr := policySvc.ActiveEngine(ctx, tenantID)
+	if activeErr == nil && activeEngine != nil {
+		return activeEngine.Config()
+	}
+
+	if activeErr != nil {
+		slog.WarnContext(ctx, "could not load tenant policy for rollback; using startup policy",
+			slog.String("tenant_id", tenantID),
+			slog.Any("error", activeErr),
+		)
+	}
+
+	return fallbackCfg
 }
