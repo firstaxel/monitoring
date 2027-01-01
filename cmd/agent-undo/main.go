@@ -398,9 +398,9 @@ func runProxy(ctx context.Context, config *bootstrap.Config, args []string) erro
 	}
 	defer closeDBs()
 
-	effectivePolicyPath := strings.TrimSpace(policyPath)
-	if effectivePolicyPath == "" {
-		effectivePolicyPath = config.PolicyFile
+	effectivePolicyPath, err := resolvePolicyPath(policyPath, config.PolicyFile)
+	if err != nil {
+		return err
 	}
 
 	startupEngine, err := bootstrap.LoadStartupPolicy(effectivePolicyPath)
@@ -692,9 +692,9 @@ func runRollback(ctx context.Context, prog string, config *bootstrap.Config, arg
 	}
 	defer closeBackend()
 
-	effectivePolicyPath := strings.TrimSpace(policyPath)
-	if effectivePolicyPath == "" {
-		effectivePolicyPath = config.PolicyFile
+	effectivePolicyPath, err := resolvePolicyPath(policyPath, config.PolicyFile)
+	if err != nil {
+		return err
 	}
 
 	startupEngine, err := bootstrap.LoadStartupPolicy(effectivePolicyPath)
@@ -938,6 +938,18 @@ func openSQLiteStore(ctx context.Context, config *bootstrap.Config, dbFlag strin
 	}
 
 	return store, closeStore, nil
+}
+
+func resolvePolicyPath(policyFlag, envPath string) (string, error) {
+	if candidate := strings.TrimSpace(policyFlag); candidate != "" {
+		return expandHomePath(candidate)
+	}
+
+	if candidate := strings.TrimSpace(envPath); candidate != "" {
+		return expandHomePath(candidate)
+	}
+
+	return "", nil
 }
 
 func resolveSQLitePath(dbFlag, envPath string) (string, error) {
