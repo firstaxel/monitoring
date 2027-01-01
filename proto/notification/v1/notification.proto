@@ -1,0 +1,131 @@
+syntax = "proto3";
+
+package notification.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// NotificationChannel represents redacted metadata for an organization's
+// configured alert delivery channel. Secret credentials are never returned.
+message NotificationChannel {
+  string id = 1;
+  string org_id = 2;
+  string kind = 3;
+  string name = 4;
+  bool enabled = 5;
+  string target_summary = 6;
+  bool has_signing_secret = 7;
+  google.protobuf.Timestamp created_at = 8;
+}
+
+// AlertRule binds an organization event type and tool pattern to a channel.
+message AlertRule {
+  string id = 1;
+  string org_id = 2;
+  string channel_id = 3;
+  string event_type = 4;
+  string tool_pattern = 5;
+  bool enabled = 6;
+  google.protobuf.Timestamp created_at = 7;
+}
+
+// NotificationDelivery records the delivery status of a notification attempt.
+message NotificationDelivery {
+  string id = 1;
+  string org_id = 2;
+  string channel_id = 3;
+  string event_id = 4;
+  string status = 5;
+  int32 attempts = 6;
+  optional string last_error = 7;
+  google.protobuf.Timestamp created_at = 8;
+  google.protobuf.Timestamp delivered_at = 9;
+}
+
+message CreateChannelRequest {
+  optional string org_id = 1;
+  string kind = 2;
+  string name = 3;
+  string config_json = 4;
+  optional bool enabled = 5;
+}
+
+message CreateChannelResponse {
+  NotificationChannel channel = 1;
+}
+
+message ListChannelsRequest {
+  optional string org_id = 1;
+}
+
+message ListChannelsResponse {
+  repeated NotificationChannel channels = 1;
+}
+
+message DeleteChannelRequest {
+  optional string org_id = 1;
+  string channel_id = 2;
+}
+
+message DeleteChannelResponse {}
+
+message CreateAlertRuleRequest {
+  optional string org_id = 1;
+  string channel_id = 2;
+  string event_type = 3;
+  optional string tool_pattern = 4;
+  optional bool enabled = 5;
+}
+
+message CreateAlertRuleResponse {
+  AlertRule rule = 1;
+}
+
+message ListAlertRulesRequest {
+  optional string org_id = 1;
+}
+
+message ListAlertRulesResponse {
+  repeated AlertRule rules = 1;
+}
+
+message DeleteAlertRuleRequest {
+  optional string org_id = 1;
+  string rule_id = 2;
+}
+
+message DeleteAlertRuleResponse {}
+
+message ListDeliveriesRequest {
+  optional string org_id = 1;
+  optional string channel_id = 2;
+  optional string status = 3;
+  optional int32 limit = 4;
+  optional int32 offset = 5;
+}
+
+message ListDeliveriesResponse {
+  repeated NotificationDelivery deliveries = 1;
+}
+
+message SendTestNotificationRequest {
+  optional string org_id = 1;
+  string channel_id = 2;
+  optional string message = 3;
+}
+
+message SendTestNotificationResponse {
+  NotificationDelivery delivery = 1;
+}
+
+// NotificationService manages organization notification channels, alert rules,
+// delivery history, and test notifications.
+service NotificationService {
+  rpc CreateChannel(CreateChannelRequest) returns (CreateChannelResponse);
+  rpc ListChannels(ListChannelsRequest) returns (ListChannelsResponse);
+  rpc DeleteChannel(DeleteChannelRequest) returns (DeleteChannelResponse);
+  rpc CreateAlertRule(CreateAlertRuleRequest) returns (CreateAlertRuleResponse);
+  rpc ListAlertRules(ListAlertRulesRequest) returns (ListAlertRulesResponse);
+  rpc DeleteAlertRule(DeleteAlertRuleRequest) returns (DeleteAlertRuleResponse);
+  rpc ListDeliveries(ListDeliveriesRequest) returns (ListDeliveriesResponse);
+  rpc SendTestNotification(SendTestNotificationRequest) returns (SendTestNotificationResponse);
+}
