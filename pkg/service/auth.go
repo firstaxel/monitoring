@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -91,6 +92,8 @@ const (
 	maxArgonIters    uint32 = 10
 
 	bootstrapAdvisoryLockKey int64 = 0x61757468_626f6f74 // "authboot"
+	orgMemberLockMaxRetries        = 20
+	orgMemberLockRetryDelay        = 25 * time.Millisecond
 
 	base62Alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
@@ -253,6 +256,28 @@ func WithTokenAuthenticator(authenticator TokenAuthenticator) AuthOption {
 	return func(s *AuthService) {
 		if authenticator != nil {
 			s.tokenAuthenticators = append(s.tokenAuthenticators, authenticator)
+		}
+	}
+}
+
+// WithRoleValidator overrides role normalization and validation for
+// InviteMember and UpdateMemberRole. When unset, only the four built-in roles
+// (OWNER, ADMIN, DEVELOPER, AUDITOR) are accepted.
+func WithRoleValidator(validator func(string) (string, error)) AuthOption {
+	return func(s *AuthService) {
+		if validator != nil {
+			s.roleValidator = validator
+		}
+	}
+}
+
+// WithAPIKeyScopeAuthorizer overrides the default role-to-scope check applied
+// in CreateAPIKey as defense-in-depth alongside the Connect-Go RBAC
+// interceptor.
+func WithAPIKeyScopeAuthorizer(authorizer func(role string, scopes []string) error) AuthOption {
+	return func(s *AuthService) {
+		if authorizer != nil {
+			s.apiKeyScopeAuthorizer = authorizer
 		}
 	}
 }
@@ -497,14 +522,17 @@ type jwtClaims struct {
 // OAuth callback exchange, email verification, and scoped API keys backed
 // exclusively by auth_db.
 type AuthService struct {
-	repo                AuthRepository
-	cfg                 AuthConfig
-	jwtKey              []byte
-	httpClient          *http.Client
-	oauthEndpoints      OAuthEndpoints
-	oauthProviders      map[string]OAuthProvider
-	passwordHasher      PasswordHasher
-	tokenAuthenticators []TokenAuthenticator
+	repo                  AuthRepository
+	cfg                   AuthConfig
+	jwtKey                []byte
+	httpClient            *http.Client
+	oauthEndpoints        OAuthEndpoints
+	oauthProviders        map[string]OAuthProvider
+	passwordHasher        PasswordHasher
+	dummyPasswordHash     string
+	tokenAuthenticators   []TokenAuthenticator
+	roleValidator         func(string) (string, error)
+	apiKeyScopeAuthorizer func(role string, scopes []string) error
 
 	quotaMu     sync.RWMutex
 	memberQuota MemberQuotaEnforcer
@@ -547,8 +575,10 @@ func NewAuthService(repo AuthRepository, cfg AuthConfig, opts ...AuthOption) (*A
 			GoogleTokenURL:  defaultGoogleTokenURL,
 			GoogleUserURL:   defaultGoogleUserURL,
 		},
-		oauthProviders: make(map[string]OAuthProvider),
-		passwordHasher: NewArgon2idHasher(),
+		oauthProviders:        make(map[string]OAuthProvider),
+		passwordHasher:        NewArgon2idHasher(),
+		roleValidator:         normalizeAndValidateRole,
+		apiKeyScopeAuthorizer: defaultAuthorizeAPIKeyScopes,
 	}
 
 	for _, opt := range opts {
@@ -556,6 +586,18 @@ func NewAuthService(repo AuthRepository, cfg AuthConfig, opts ...AuthOption) (*A
 			opt(svc)
 		}
 	}
+
+	// Precompute a dummy hash using the active hasher so Login can perform
+	// comparable verification work on missing or OAuth-only accounts.
+	dummySecret, _, err := generateTokenAndHash()
+	if err != nil {
+		return nil, fmt.Errorf("auth: generate dummy password secret: %w", err)
+	}
+	dummyHash, err := svc.passwordHasher.Hash(dummySecret)
+	if err != nil {
+		return nil, fmt.Errorf("auth: hash dummy password: %w", err)
+	}
+	svc.dummyPasswordHash = dummyHash
 
 	// Register built-in providers after opts so WithOAuthHTTPClient and
 	// WithOAuthEndpoints apply regardless of option order, while explicit
@@ -591,16 +633,36 @@ func (s *AuthService) SetMemberQuotaEnforcer(enforcer MemberQuotaEnforcer) {
 	s.quotaMu.Unlock()
 }
 
-func (s *AuthService) checkMemberQuota(ctx context.Context, orgID string) error {
+func (s *AuthService) getMemberQuotaEnforcer() MemberQuotaEnforcer {
 	s.quotaMu.RLock()
-	enforcer := s.memberQuota
-	s.quotaMu.RUnlock()
+	defer s.quotaMu.RUnlock()
 
+	return s.memberQuota
+}
+
+func (s *AuthService) checkMemberQuota(ctx context.Context, orgID string) error {
+	enforcer := s.getMemberQuotaEnforcer()
 	if enforcer == nil {
 		return nil
 	}
 
 	return enforcer.CheckAddMember(ctx, orgID)
+}
+
+func (s *AuthService) validateRole(raw string) (string, error) {
+	if s.roleValidator != nil {
+		return s.roleValidator(raw)
+	}
+
+	return normalizeAndValidateRole(raw)
+}
+
+func (s *AuthService) authorizeAPIKeyScopes(role string, scopes []string) error {
+	if s.apiKeyScopeAuthorizer != nil {
+		return s.apiKeyScopeAuthorizer(role, scopes)
+	}
+
+	return defaultAuthorizeAPIKeyScopes(role, scopes)
 }
 
 // Register creates a user account, default organization with OWNER membership,
@@ -770,6 +832,8 @@ func (s *AuthService) Login(ctx context.Context, req LoginRequest) (LoginResult,
 	userRow, err := s.repo.GetUserByEmail(ctx, email)
 	if err != nil {
 		if db.IsNotFound(err) {
+			s.verifyDummyPassword(ctx, req.Password)
+
 			return LoginResult{}, unauthorizedError("invalid email or password")
 		}
 
@@ -777,6 +841,8 @@ func (s *AuthService) Login(ctx context.Context, req LoginRequest) (LoginResult,
 	}
 
 	if !userRow.PasswordHash.Valid {
+		s.verifyDummyPassword(ctx, req.Password)
+
 		return LoginResult{}, unauthorizedError("invalid email or password")
 	}
 
@@ -1275,7 +1341,7 @@ func (s *AuthService) InviteMember(ctx context.Context, req InviteMemberRequest)
 		return InviteMemberResult{}, err
 	}
 
-	role, err := normalizeAndValidateRole(req.Role)
+	role, err := s.validateRole(req.Role)
 	if err != nil {
 		return InviteMemberResult{}, err
 	}
@@ -1358,11 +1424,10 @@ func (s *AuthService) AcceptInvitation(ctx context.Context, req AcceptInvitation
 	tokenHash := sha256Hex(rawToken)
 	now := time.Now().UTC()
 
-	var (
-		orgRow authsqlc.Organization
-		memRow authsqlc.Membership
-	)
-
+	// Peek the invitation in a short transaction so we validate eligibility and
+	// learn org_id without holding any DB transaction or row lock open across
+	// external MemberQuotaEnforcer I/O.
+	var peekedOrgID pgtype.UUID
 	err = s.repo.InTx(ctx, func(q authsqlc.Querier) error {
 		inv, txErr := q.GetInvitationByTokenHashForUpdate(ctx, tokenHash)
 		if txErr != nil {
@@ -1390,8 +1455,80 @@ func (s *AuthService) AcceptInvitation(ctx context.Context, req AcceptInvitation
 			return fmt.Errorf("check existing membership: %w", memErr)
 		}
 
-		if quotaErr := s.checkMemberQuota(ctx, formatUUID(inv.OrgID)); quotaErr != nil {
-			return quotaErr
+		peekedOrgID = inv.OrgID
+
+		return nil
+	})
+	if err != nil {
+		return AcceptInvitationResult{}, err
+	}
+
+	// Serialize quota check + membership creation per org via an advisory lock
+	// so concurrent invitation accepts cannot race past seat limits while also
+	// keeping auth_db transactions closed during external quota calls.
+	if quotaEnforcer := s.getMemberQuotaEnforcer(); quotaEnforcer != nil {
+		unlock, lockErr := s.acquireOrgMemberLock(ctx, peekedOrgID)
+		if lockErr != nil {
+			return AcceptInvitationResult{}, lockErr
+		}
+		defer func() {
+			if unlockErr := unlock(); unlockErr != nil {
+				slog.WarnContext(ctx, "failed to release org member advisory lock",
+					slog.String("org_id", formatUUID(peekedOrgID)),
+					slog.Any("error", unlockErr),
+				)
+			}
+		}()
+
+		if quotaErr := quotaEnforcer.CheckAddMember(ctx, formatUUID(peekedOrgID)); quotaErr != nil {
+			return AcceptInvitationResult{}, quotaErr
+		}
+	}
+
+	var (
+		orgRow authsqlc.Organization
+		memRow authsqlc.Membership
+	)
+
+	err = s.repo.InTx(ctx, func(q authsqlc.Querier) error {
+		// Lock organization before invitation to match UpdateMemberRole and
+		// RemoveMember lock ordering.
+		if _, txErr := q.LockOrganization(ctx, peekedOrgID); txErr != nil {
+			if db.IsNotFound(txErr) {
+				return notFoundError("organization not found")
+			}
+
+			return fmt.Errorf("lock organization: %w", txErr)
+		}
+
+		inv, txErr := q.GetInvitationByTokenHashForUpdate(ctx, tokenHash)
+		if txErr != nil {
+			if db.IsNotFound(txErr) {
+				return validationError("invalid or expired invitation token")
+			}
+
+			return fmt.Errorf("get invitation: %w", txErr)
+		}
+
+		if inv.AcceptedAt.Valid || !inv.ExpiresAt.Valid || !inv.ExpiresAt.Time.After(now) {
+			return validationError("invalid or expired invitation token")
+		}
+
+		if !strings.EqualFold(inv.Email, userRow.Email) {
+			return forbiddenError("invitation email does not match authenticated user")
+		}
+
+		if inv.OrgID != peekedOrgID {
+			return conflictError("invitation organization changed concurrently")
+		}
+
+		if _, memErr := q.GetMembership(ctx, authsqlc.GetMembershipParams{
+			OrgID:  inv.OrgID,
+			UserID: userID,
+		}); memErr == nil {
+			return conflictError("user is already a member of this organization")
+		} else if !db.IsNotFound(memErr) {
+			return fmt.Errorf("check existing membership: %w", memErr)
 		}
 
 		affected, txErr := q.MarkInvitationAccepted(ctx, inv.ID)
@@ -1451,7 +1588,7 @@ func (s *AuthService) UpdateMemberRole(ctx context.Context, req UpdateMemberRole
 		return Membership{}, err
 	}
 
-	role, err := normalizeAndValidateRole(req.Role)
+	role, err := s.validateRole(req.Role)
 	if err != nil {
 		return Membership{}, err
 	}
@@ -1584,6 +1721,11 @@ func (s *AuthService) RemoveMember(ctx context.Context, req RemoveMemberRequest)
 
 // CreateAPIKey issues a new scoped au_live_<32-byte-base62> API key, storing
 // only its SHA-256 hash and returning the plaintext key exactly once.
+//
+// While the Connect-Go RBAC interceptor (pkg/middleware/auth.go) enforces
+// per-RPC authorization at the transport boundary, CreateAPIKey also checks
+// the creator's organization role against the requested scopes as
+// defense-in-depth for direct service callers.
 func (s *AuthService) CreateAPIKey(ctx context.Context, req CreateAPIKeyRequest) (CreateAPIKeyResult, error) {
 	orgID, err := parseUUID("org_id", req.OrgID)
 	if err != nil {
@@ -1622,15 +1764,20 @@ func (s *AuthService) CreateAPIKey(ctx context.Context, req CreateAPIKeyRequest)
 		return CreateAPIKeyResult{}, forbiddenError("verified email is required to create api keys")
 	}
 
-	if _, err := s.repo.GetMembership(ctx, authsqlc.GetMembershipParams{
+	membership, err := s.repo.GetMembership(ctx, authsqlc.GetMembershipParams{
 		OrgID:  orgID,
 		UserID: createdBy,
-	}); err != nil {
+	})
+	if err != nil {
 		if db.IsNotFound(err) {
 			return CreateAPIKeyResult{}, forbiddenError("user is not a member of this organization")
 		}
 
 		return CreateAPIKeyResult{}, fmt.Errorf("verify organization membership: %w", err)
+	}
+
+	if err := s.authorizeAPIKeyScopes(membership.Role, scopes); err != nil {
+		return CreateAPIKeyResult{}, err
 	}
 
 	keyID, err := newUUID()
@@ -2560,6 +2707,88 @@ func validatePassword(password string) error {
 	}
 
 	return nil
+}
+
+func (s *AuthService) verifyDummyPassword(ctx context.Context, password string) {
+	if s.dummyPasswordHash == "" {
+		return
+	}
+
+	if _, err := s.passwordHasher.Verify(password, s.dummyPasswordHash); err != nil {
+		slog.WarnContext(ctx, "dummy password verification failed",
+			slog.Any("error", err),
+		)
+	}
+}
+
+func (s *AuthService) acquireOrgMemberLock(ctx context.Context, orgID pgtype.UUID) (func() error, error) {
+	key := orgMemberAdvisoryLockKey(orgID)
+
+	for attempt := range orgMemberLockMaxRetries {
+		unlock, locked, err := s.repo.TryAdvisoryLock(ctx, key)
+		if err != nil {
+			return nil, fmt.Errorf("acquire org member advisory lock: %w", err)
+		}
+		if locked {
+			return unlock, nil
+		}
+
+		if attempt == orgMemberLockMaxRetries-1 {
+			break
+		}
+
+		timer := time.NewTimer(orgMemberLockRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+
+	return nil, conflictError("another membership update is in progress for this organization; please retry")
+}
+
+func orgMemberAdvisoryLockKey(orgID pgtype.UUID) int64 {
+	sum := sha256.Sum256(append([]byte("auth:org-member:"), orgID.Bytes[:]...))
+
+	return int64(binary.BigEndian.Uint64(sum[:8]))
+}
+
+func defaultAuthorizeAPIKeyScopes(role string, scopes []string) error {
+	normalizedRole := strings.ToUpper(strings.TrimSpace(role))
+
+	switch normalizedRole {
+	case RoleOwner, RoleAdmin:
+		return nil
+	case RoleDeveloper:
+		for _, scope := range scopes {
+			if strings.HasPrefix(scope, "billing:") || strings.HasPrefix(scope, "members:") {
+				return forbiddenError(fmt.Sprintf("role %s cannot create api keys with scope %q", normalizedRole, scope))
+			}
+
+			switch scope {
+			case ScopeProxyWrite, ScopeRunsRead, ScopeRunsRollback:
+			default:
+				if !strings.HasSuffix(scope, ":read") {
+					return forbiddenError(fmt.Sprintf("role %s cannot create api keys with scope %q", normalizedRole, scope))
+				}
+			}
+		}
+
+		return nil
+	case RoleAuditor:
+		for _, scope := range scopes {
+			if !strings.HasSuffix(scope, ":read") {
+				return forbiddenError(fmt.Sprintf("role %s cannot create api keys with scope %q", normalizedRole, scope))
+			}
+		}
+
+		return nil
+	default:
+		return forbiddenError(fmt.Sprintf("role %q is not authorized to create api keys", role))
+	}
 }
 
 func normalizeAndValidateRole(raw string) (string, error) {
