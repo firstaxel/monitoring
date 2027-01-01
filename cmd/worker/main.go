@@ -46,41 +46,7 @@ const (
 	defaultHealthAddr        = ":8081"
 )
 
-// workerConfig holds environment configuration scoped to cmd/worker until
-// Wave 2 config consolidation merges these fields into bootstrap.Config.
-type workerConfig struct {
-	LogLevel              slog.Level    `env:"LOG_LEVEL,default=info"`
-	LogFormat             log.Format    `env:"LOG_FORMAT,default=auto"`
-	WorkerHealthAddr      string        `env:"WORKER_HEALTH_ADDR,default=:8081"`
-	ShutdownTimeout       time.Duration `env:"SHUTDOWN_TIMEOUT,default=10s"`
-	NATSURL               string        `env:"NATS_URL"`
-	DatabaseURL           string        `env:"DATABASE_URL"`
-	JournalDBURL          string        `env:"JOURNAL_DATABASE_URL"`
-	AuthDBURL             string        `env:"AUTH_DATABASE_URL"`
-	NotificationDBURL     string        `env:"NOTIFICATION_DATABASE_URL"`
-	BillingDBURL          string        `env:"BILLING_DATABASE_URL"`
-	AutoMigrate           bool          `env:"AUTO_MIGRATE,default=false"`
-	BillingEnabled        bool          `env:"BILLING_ENABLED,default=false"`
-	DefaultRetentionDays  int           `env:"DEFAULT_RETENTION_DAYS,default=0"`
-	EncryptionKey         string        `env:"ENCRYPTION_KEY"`
-	AllowPrivateWebhooks  bool          `env:"ALLOW_PRIVATE_WEBHOOKS,default=false"`
-	EmailProvider         string        `env:"EMAIL_PROVIDER,default=smtp"`
-	EmailFrom             string        `env:"EMAIL_FROM"`
-	SMTPHost              string        `env:"SMTP_HOST,default=localhost"`
-	SMTPPort              int           `env:"SMTP_PORT,default=1025"`
-	SMTPUser              string        `env:"SMTP_USER"`
-	SMTPPass              string        `env:"SMTP_PASS"`
-	SMTPFrom              string        `env:"SMTP_FROM,default=noreply@agent-undo.local"`
-	SMTPUseTLS            bool          `env:"SMTP_USE_TLS,default=false"`
-	SMTPRequireTLS        bool          `env:"SMTP_REQUIRE_TLS,default=false"`
-	SMTPAllowInsecureAuth bool          `env:"SMTP_ALLOW_INSECURE_AUTH,default=false"`
-	ResendAPIKey          string        `env:"RESEND_API_KEY"`
-	StripeSecretKey       string        `env:"STRIPE_SECRET_KEY"`
-	StripeWebhookSecret   string        `env:"STRIPE_WEBHOOK_SECRET"`
-	StripeMeterEventName  string        `env:"STRIPE_METER_EVENT_NAME"`
-}
-
-func (c *workerConfig) journalDatabaseURL() string {
+func journalDatabaseURL(c *bootstrap.Config) string {
 	if trimmed := strings.TrimSpace(c.JournalDBURL); trimmed != "" {
 		return trimmed
 	}
@@ -88,7 +54,7 @@ func (c *workerConfig) journalDatabaseURL() string {
 	return strings.TrimSpace(c.DatabaseURL)
 }
 
-func (c *workerConfig) healthAddr() string {
+func workerHealthAddr(c *bootstrap.Config) string {
 	if trimmed := strings.TrimSpace(c.WorkerHealthAddr); trimmed != "" {
 		return trimmed
 	}
@@ -96,7 +62,7 @@ func (c *workerConfig) healthAddr() string {
 	return defaultHealthAddr
 }
 
-func (c *workerConfig) shutdownTimeout() time.Duration {
+func workerShutdownTimeout(c *bootstrap.Config) time.Duration {
 	if c.ShutdownTimeout > 0 {
 		return c.ShutdownTimeout
 	}
@@ -160,7 +126,7 @@ func run() error {
 
 	context.AfterFunc(ctx, stop)
 
-	cfg, err := env.New[workerConfig]()
+	cfg, err := env.New[bootstrap.Config]()
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
@@ -188,7 +154,7 @@ func run() error {
 	}
 	defer dbs.close()
 
-	bus, err := buildEventBus(ctx, cfg)
+	bus, err := bootstrap.NewEventBus(ctx, cfg, "worker")
 	if err != nil {
 		return err
 	}
@@ -204,7 +170,7 @@ func run() error {
 		}
 	}()
 
-	emailSender, err := buildEmailSender(cfg)
+	emailSender, err := bootstrap.NewEmailSender(cfg)
 	if err != nil {
 		return err
 	}
@@ -272,12 +238,12 @@ func run() error {
 	}()
 	slog.InfoContext(ctx, "started scheduled jobs", slog.Any("jobs", scheduler.EnabledJobs()))
 
-	healthServer, listener, err := startHealthListener(ctx, cfg.healthAddr(), dbs.pingers())
+	healthServer, listener, err := startHealthListener(ctx, workerHealthAddr(cfg), dbs.pingers())
 	if err != nil {
 		cronCancel()
-		drainErr := drainBus(bus, subCancel, cfg.shutdownTimeout())
+		drainErr := drainBus(bus, subCancel, workerShutdownTimeout(cfg))
 		busClosed = true
-		waitErr := waitCronDone(cronDone, cfg.shutdownTimeout())
+		waitErr := waitCronDone(cronDone, workerShutdownTimeout(cfg))
 
 		return errors.Join(err, drainErr, waitErr)
 	}
@@ -300,7 +266,7 @@ func run() error {
 		slog.InfoContext(ctx, "shutting down worker", slog.Any("cause", context.Cause(ctx)))
 	}
 
-	shutdownTimeout := cfg.shutdownTimeout()
+	shutdownTimeout := workerShutdownTimeout(cfg)
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancelShutdown()
 
@@ -321,13 +287,13 @@ func run() error {
 	return errors.Join(healthErr, shutdownHealthErr, drainErr, cronWaitErr)
 }
 
-func autoMigrate(ctx context.Context, cfg *workerConfig) error {
+func autoMigrate(ctx context.Context, cfg *bootstrap.Config) error {
 	targets := []struct {
 		name       string
 		url        string
 		migrations fs.FS
 	}{
-		{name: "journal", url: cfg.journalDatabaseURL(), migrations: journaldb.Migrations},
+		{name: "journal", url: journalDatabaseURL(cfg), migrations: journaldb.Migrations},
 		{name: "auth", url: strings.TrimSpace(cfg.AuthDBURL), migrations: authdb.Migrations},
 		{name: "notification", url: strings.TrimSpace(cfg.NotificationDBURL), migrations: notificationdb.Migrations},
 	}
@@ -357,10 +323,10 @@ func autoMigrate(ctx context.Context, cfg *workerConfig) error {
 	return nil
 }
 
-func connectDatabases(ctx context.Context, cfg *workerConfig) (*workerDatabases, error) {
+func connectDatabases(ctx context.Context, cfg *bootstrap.Config) (*workerDatabases, error) {
 	dbs := &workerDatabases{}
 
-	if journalURL := cfg.journalDatabaseURL(); journalURL != "" {
+	if journalURL := journalDatabaseURL(cfg); journalURL != "" {
 		db, err := journaldb.New(ctx, journalURL)
 		if err != nil {
 			dbs.close()
@@ -403,69 +369,9 @@ func connectDatabases(ctx context.Context, cfg *workerConfig) (*workerDatabases,
 	return dbs, nil
 }
 
-func buildEventBus(ctx context.Context, cfg *workerConfig) (events.Bus, error) {
-	if natsURL := strings.TrimSpace(cfg.NATSURL); natsURL != "" {
-		bus, err := events.NewNATSBus(ctx, natsURL, events.WithConnectionName("worker"))
-		if err != nil {
-			return nil, fmt.Errorf("connect nats event bus: %w", err)
-		}
-
-		slog.InfoContext(ctx, "connected to NATS JetStream event bus")
-
-		return bus, nil
-	}
-
-	slog.WarnContext(ctx, "no NATS_URL configured; falling back to in-memory event bus")
-
-	return events.NewMemoryBus(events.DefaultMemoryBufferSize), nil
-}
-
-func buildEmailSender(cfg *workerConfig) (email.Sender, error) {
-	from := strings.TrimSpace(cfg.EmailFrom)
-	if from == "" {
-		from = strings.TrimSpace(cfg.SMTPFrom)
-	}
-
-	switch provider := strings.ToLower(strings.TrimSpace(cfg.EmailProvider)); provider {
-	case "", "smtp":
-		sender, err := email.NewSMTPSender(email.SMTPConfig{
-			Host:              cfg.SMTPHost,
-			Port:              cfg.SMTPPort,
-			Username:          cfg.SMTPUser,
-			Password:          cfg.SMTPPass,
-			From:              from,
-			UseTLS:            cfg.SMTPUseTLS,
-			RequireTLS:        cfg.SMTPRequireTLS,
-			AllowInsecureAuth: cfg.SMTPAllowInsecureAuth,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("configure smtp email sender: %w", err)
-		}
-
-		return sender, nil
-
-	case "resend":
-		sender, err := email.NewResendSender(email.ResendConfig{
-			APIKey: cfg.ResendAPIKey,
-			From:   from,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("configure resend email sender: %w", err)
-		}
-
-		return sender, nil
-
-	case "none", "disabled":
-		return nil, nil
-
-	default:
-		return nil, fmt.Errorf("unsupported EMAIL_PROVIDER %q", cfg.EmailProvider)
-	}
-}
-
 func buildNotificationService(
 	notificationDB *notificationdb.DB,
-	cfg *workerConfig,
+	cfg *bootstrap.Config,
 	bus events.Bus,
 	emailSender email.Sender,
 	dispatcher notify.Dispatcher,
@@ -499,7 +405,7 @@ func buildNotificationService(
 func buildBilling(
 	ctx context.Context,
 	billingDB *billingdb.DB,
-	cfg *workerConfig,
+	cfg *bootstrap.Config,
 	bus events.Bus,
 ) (*service.BillingService, billing.QuotaEnforcer, error) {
 	if !cfg.BillingEnabled {

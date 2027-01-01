@@ -122,19 +122,20 @@ func (s *JournalService) InterceptCall(ctx context.Context, req InterceptRequest
 
 	switch decision.Classification {
 	case policy.ReadOnly:
-		return s.interceptReadOnly(ctx, rid, toolName, adapterName, args, decision, forwardFn)
+		return s.interceptReadOnly(ctx, formatUUID(tid), rid, toolName, adapterName, args, decision, forwardFn)
 	case policy.Reversible:
 		dryRun := req.DryRun || runRow.DryRun
 
 		return s.interceptReversible(ctx, formatUUID(tid), rid, toolName, matchedAdapter, args, decision, dryRun, forwardFn)
 	default:
 		// Fail-closed: IRREVERSIBLE or any unrecognized classification is blocked.
-		return s.interceptIrreversible(ctx, rid, toolName, adapterName, args, decision)
+		return s.interceptIrreversible(ctx, formatUUID(tid), rid, toolName, adapterName, args, decision)
 	}
 }
 
 func (s *JournalService) interceptIrreversible(
 	ctx context.Context,
+	tenantID string,
 	runID pgtype.UUID,
 	toolName string,
 	adapterName string,
@@ -155,6 +156,7 @@ func (s *JournalService) interceptIrreversible(
 	}
 
 	s.publishAction(ctx, action)
+	s.publishActionRecordedEvent(ctx, tenantID, action)
 
 	slog.InfoContext(ctx, "blocked irreversible tool call",
 		slog.String("run_id", action.RunID),
@@ -174,6 +176,7 @@ func (s *JournalService) interceptIrreversible(
 
 func (s *JournalService) interceptReadOnly(
 	ctx context.Context,
+	tenantID string,
 	runID pgtype.UUID,
 	toolName string,
 	adapterName string,
@@ -217,6 +220,7 @@ func (s *JournalService) interceptReadOnly(
 	}
 
 	s.publishAction(saveCtx, action)
+	s.publishActionRecordedEvent(saveCtx, tenantID, action)
 
 	reason := ""
 	if forwardErr != nil {
@@ -269,6 +273,7 @@ func (s *JournalService) interceptReversible(
 		}
 
 		s.publishAction(ctx, action)
+		s.publishActionRecordedEvent(ctx, tenantID, action)
 
 		slog.WarnContext(ctx, "blocked reversible action after before-state failure",
 			slog.String("run_id", canonicalRunID),
@@ -303,6 +308,7 @@ func (s *JournalService) interceptReversible(
 		}
 
 		s.publishAction(ctx, action)
+		s.publishActionRecordedEvent(ctx, tenantID, action)
 
 		return InterceptResult{
 			Action:         action,
@@ -334,6 +340,7 @@ func (s *JournalService) interceptReversible(
 		}
 
 		s.publishAction(saveCtx, action)
+		s.publishActionRecordedEvent(saveCtx, tenantID, action)
 
 		return InterceptResult{
 			Action:         action,
@@ -385,6 +392,7 @@ func (s *JournalService) interceptReversible(
 	}
 
 	s.publishAction(saveCtx, action)
+	s.publishActionRecordedEvent(saveCtx, tenantID, action)
 
 	return InterceptResult{
 		Action:         action,

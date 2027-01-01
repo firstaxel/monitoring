@@ -12,6 +12,19 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const countMembersByOrg = `-- name: CountMembersByOrg :one
+SELECT COUNT(*)
+FROM memberships
+WHERE org_id = $1
+`
+
+func (q *Queries) CountMembersByOrg(ctx context.Context, orgID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, countMembersByOrg, orgID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countOrgOwners = `-- name: CountOrgOwners :one
 SELECT COUNT(*)
 FROM memberships

@@ -33,6 +33,8 @@ type AuthService interface {
 	CreateAPIKey(ctx context.Context, req service.CreateAPIKeyRequest) (service.CreateAPIKeyResult, error)
 	ListAPIKeys(ctx context.Context, orgID string) ([]service.APIKey, error)
 	RevokeAPIKey(ctx context.Context, req service.RevokeAPIKeyRequest) (service.APIKey, error)
+	AuthenticateBearer(ctx context.Context, token, requestedOrgID string) (service.AuthPrincipal, error)
+	CountOrgMembers(ctx context.Context, orgID string) (int64, error)
 }
 
 // AuthHandler implements auth.v1.AuthService over Connect-Go.
@@ -123,6 +125,7 @@ func (h *AuthHandler) Logout(
 	if err := h.svc.Logout(ctx, service.LogoutRequest{
 		SessionID:    principal.SessionID,
 		RefreshToken: req.Msg.GetRefreshToken(),
+		UserID:       principal.UserID,
 	}); err != nil {
 		return nil, toConnectError(ctx, err)
 	}
@@ -393,6 +396,63 @@ func (h *AuthHandler) RevokeAPIKey(
 
 	return connect.NewResponse(&authv1.RevokeAPIKeyResponse{
 		ApiKey: apiKeyToProto(key),
+	}), nil
+}
+
+// AuthenticateBearer validates a bearer JWT or API key for an internal caller.
+// It is protected by InternalAuthInterceptor and excluded from gateway
+// DefaultRPCPolicies.
+func (h *AuthHandler) AuthenticateBearer(
+	ctx context.Context,
+	req *connect.Request[authv1.AuthenticateBearerRequest],
+) (*connect.Response[authv1.AuthenticateBearerResponse], error) {
+	principal, err := h.svc.AuthenticateBearer(ctx, req.Msg.GetToken(), req.Msg.GetRequestedOrgId())
+	if err != nil {
+		return nil, toConnectError(ctx, err)
+	}
+
+	var claims map[string]string
+	if len(principal.Metadata) > 0 {
+		claims = make(map[string]string, len(principal.Metadata))
+		for k, v := range principal.Metadata {
+			if s, ok := v.(string); ok {
+				claims[k] = s
+			}
+		}
+		if len(claims) == 0 {
+			claims = nil
+		}
+	}
+
+	return connect.NewResponse(&authv1.AuthenticateBearerResponse{
+		UserId:     principal.UserID,
+		OrgId:      principal.OrgID,
+		SessionId:  principal.SessionID,
+		Role:       principal.Role,
+		Scopes:     principal.Scopes,
+		AuthMethod: principal.AuthMethod,
+		Claims:     claims,
+	}), nil
+}
+
+// CountOrgMembers returns the active membership count for an organization for
+// internal callers such as cmd/billing.
+func (h *AuthHandler) CountOrgMembers(
+	ctx context.Context,
+	req *connect.Request[authv1.CountOrgMembersRequest],
+) (*connect.Response[authv1.CountOrgMembersResponse], error) {
+	orgID := strings.TrimSpace(req.Msg.GetOrgId())
+	if orgID == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("org_id is required"))
+	}
+
+	count, err := h.svc.CountOrgMembers(ctx, orgID)
+	if err != nil {
+		return nil, toConnectError(ctx, err)
+	}
+
+	return connect.NewResponse(&authv1.CountOrgMembersResponse{
+		Count: count,
 	}), nil
 }
 

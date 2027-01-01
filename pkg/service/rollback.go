@@ -17,6 +17,7 @@ import (
 	"github.com/firstaxel/monitoring/pkg/adapter"
 	"github.com/firstaxel/monitoring/pkg/db"
 	journalsqlc "github.com/firstaxel/monitoring/pkg/db/journal/sqlc"
+	"github.com/firstaxel/monitoring/pkg/events"
 )
 
 const (
@@ -259,12 +260,12 @@ func (s *JournalService) rollback(ctx context.Context, tenantID, runID string, t
 		if !ok || connAdapter == nil {
 			errMsg := fmt.Sprintf("adapter %q is not registered", candidate.AdapterName)
 
-			return s.recordRollbackFailure(ctx, tid, rid, candidate, errMsg, result)
+			return s.recordRollbackFailure(ctx, tid, rid, candidate, targetSeq, errMsg, result)
 		}
 
 		adapterCtx := adapter.WithOrgID(ctx, formatUUID(tid))
 		if execErr := connAdapter.ExecuteRollback(adapterCtx, candidate.InversePlanJson); execErr != nil {
-			return s.recordRollbackFailure(ctx, tid, rid, candidate, execErr.Error(), result)
+			return s.recordRollbackFailure(ctx, tid, rid, candidate, targetSeq, execErr.Error(), result)
 		}
 
 		saveCtx, cancel := persistContext(ctx)
@@ -316,6 +317,18 @@ func (s *JournalService) rollback(ctx context.Context, tenantID, runID string, t
 
 	result.RunStatus = updatedRunRow.Status
 	s.publishRun(saveCtx, s.hydrateRun(saveCtx, updatedRunRow))
+	s.publishRollbackEvent(
+		saveCtx,
+		formatUUID(tid),
+		events.SubjectRollbackCompleted,
+		result.RunID,
+		result.RunStatus,
+		int(result.RolledBackCount),
+		0,
+		int(result.SkippedCount),
+		targetSeq,
+		"",
+	)
 
 	slog.InfoContext(ctx, "rollback completed",
 		slog.String("run_id", canonicalRunID),
@@ -353,6 +366,7 @@ func (s *JournalService) recordRollbackFailure(
 	tenantID pgtype.UUID,
 	runID pgtype.UUID,
 	candidate journalsqlc.Action,
+	targetSeq *int32,
 	errMsg string,
 	result RollbackResult,
 ) (RollbackResult, error) {
@@ -399,6 +413,19 @@ func (s *JournalService) recordRollbackFailure(
 		Status:       RollbackStepFailed,
 		ErrorMessage: new(errMsg),
 	})
+
+	s.publishRollbackEvent(
+		saveCtx,
+		formatUUID(tenantID),
+		events.SubjectRollbackFailed,
+		result.RunID,
+		result.RunStatus,
+		int(result.RolledBackCount),
+		1,
+		int(result.SkippedCount),
+		targetSeq,
+		errMsg,
+	)
 
 	return result, nil
 }
@@ -691,6 +718,23 @@ func (s *JournalService) FinishRemoteRollback(ctx context.Context, req FinishRem
 	}
 
 	if req.Aborted && lease.rolledBackCount == 0 && lease.failedCount == 0 {
+		errText := ""
+		if result.ErrorMessage != nil {
+			errText = *result.ErrorMessage
+		}
+		s.publishRollbackEvent(
+			saveCtx,
+			formatUUID(tid),
+			events.SubjectRollbackFailed,
+			result.RunID,
+			result.RunStatus,
+			0,
+			0,
+			int(result.SkippedCount),
+			lease.targetSeq,
+			errText,
+		)
+
 		slog.WarnContext(saveCtx, "remote rollback aborted before any action changed",
 			slog.String("run_id", canonicalRunID),
 			slog.String("tenant_id", formatUUID(tid)),
@@ -730,6 +774,27 @@ func (s *JournalService) FinishRemoteRollback(ctx context.Context, req FinishRem
 
 	result.RunStatus = updatedRunRow.Status
 	s.publishRun(saveCtx, s.hydrateRun(saveCtx, updatedRunRow))
+
+	subject := events.SubjectRollbackCompleted
+	if lease.failedCount > 0 || req.Aborted {
+		subject = events.SubjectRollbackFailed
+	}
+	errText := ""
+	if result.ErrorMessage != nil {
+		errText = *result.ErrorMessage
+	}
+	s.publishRollbackEvent(
+		saveCtx,
+		formatUUID(tid),
+		subject,
+		result.RunID,
+		result.RunStatus,
+		int(result.RolledBackCount),
+		int(lease.failedCount),
+		int(result.SkippedCount),
+		lease.targetSeq,
+		errText,
+	)
 
 	slog.InfoContext(saveCtx, "remote rollback finished",
 		slog.String("run_id", canonicalRunID),

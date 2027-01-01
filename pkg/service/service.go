@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/firstaxel/monitoring/pkg/apperr"
+	"github.com/firstaxel/monitoring/pkg/events"
 )
 
 // Run status constants persisted in journal_db.runs.
@@ -44,7 +46,50 @@ const (
 	RollbackStepFailed            = "ROLLBACK_FAILED"
 )
 
-const persistCleanupTimeout = 5 * time.Second
+const (
+	persistCleanupTimeout = 5 * time.Second
+	eventPublishTimeout   = 2 * time.Second
+)
+
+func publishBestEffort(ctx context.Context, bus events.Bus, orgID, subject string, build func(events.Envelope) any) {
+	if bus == nil {
+		return
+	}
+
+	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), eventPublishTimeout)
+	defer cancel()
+
+	env, err := events.NewEnvelope(pubCtx, orgID)
+	if err != nil {
+		slog.WarnContext(pubCtx, "failed to create event envelope",
+			slog.String("subject", subject),
+			slog.String("org_id", orgID),
+			slog.Any("error", err),
+		)
+
+		return
+	}
+
+	payload := build(env)
+	msg, err := events.MarshalMessage(pubCtx, subject, env, payload)
+	if err != nil {
+		slog.WarnContext(pubCtx, "failed to marshal event",
+			slog.String("subject", subject),
+			slog.String("org_id", orgID),
+			slog.Any("error", err),
+		)
+
+		return
+	}
+
+	if err := bus.Publish(pubCtx, subject, msg); err != nil {
+		slog.WarnContext(pubCtx, "failed to publish event",
+			slog.String("subject", subject),
+			slog.String("org_id", orgID),
+			slog.Any("error", err),
+		)
+	}
+}
 
 func validationError(msg string) error {
 	return apperr.New(http.StatusBadRequest, msg, apperr.ErrValidation)
