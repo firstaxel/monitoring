@@ -10,20 +10,30 @@ import (
 )
 
 type Action struct {
-	ID              pgtype.UUID        `json:"id"`
-	RunID           pgtype.UUID        `json:"runId"`
-	SeqNum          int32              `json:"seqNum"`
-	ToolName        string             `json:"toolName"`
-	AdapterName     string             `json:"adapterName"`
-	Classification  string             `json:"classification"`
-	ArgumentsJson   []byte             `json:"argumentsJson"`
-	BeforeStateJson []byte             `json:"beforeStateJson"`
-	AfterStateJson  []byte             `json:"afterStateJson"`
-	InversePlanJson []byte             `json:"inversePlanJson"`
-	Status          string             `json:"status"`
-	ErrorMessage    null.String        `json:"errorMessage"`
-	CreatedAt       pgtype.Timestamptz `json:"createdAt"`
-	RolledBackAt    pgtype.Timestamptz `json:"rolledBackAt"`
+	ID                pgtype.UUID        `json:"id"`
+	RunID             pgtype.UUID        `json:"runId"`
+	SeqNum            int32              `json:"seqNum"`
+	ToolName          string             `json:"toolName"`
+	AdapterName       string             `json:"adapterName"`
+	Classification    string             `json:"classification"`
+	ArgumentsJson     []byte             `json:"argumentsJson"`
+	BeforeStateJson   []byte             `json:"beforeStateJson"`
+	AfterStateJson    []byte             `json:"afterStateJson"`
+	InversePlanJson   []byte             `json:"inversePlanJson"`
+	Status            string             `json:"status"`
+	ErrorMessage      null.String        `json:"errorMessage"`
+	CreatedAt         pgtype.Timestamptz `json:"createdAt"`
+	RolledBackAt      pgtype.Timestamptz `json:"rolledBackAt"`
+	SnapshotsPrunedAt pgtype.Timestamptz `json:"snapshotsPrunedAt"`
+}
+
+type RollbackLease struct {
+	LeaseID   pgtype.UUID        `json:"leaseId"`
+	RunID     pgtype.UUID        `json:"runId"`
+	TenantID  pgtype.UUID        `json:"tenantId"`
+	TargetSeq null.Int64         `json:"targetSeq"`
+	ExpiresAt pgtype.Timestamptz `json:"expiresAt"`
+	CreatedAt pgtype.Timestamptz `json:"createdAt"`
 }
 
 type Run struct {

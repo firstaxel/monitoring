@@ -28,7 +28,7 @@ INSERT INTO actions (
     error_message
 )
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-RETURNING id, run_id, seq_num, tool_name, adapter_name, classification, arguments_json, before_state_json, after_state_json, inverse_plan_json, status, error_message, created_at, rolled_back_at
+RETURNING id, run_id, seq_num, tool_name, adapter_name, classification, arguments_json, before_state_json, after_state_json, inverse_plan_json, status, error_message, created_at, rolled_back_at, snapshots_pruned_at
 `
 
 type CreateActionParams struct {
@@ -77,6 +77,7 @@ func (q *Queries) CreateAction(ctx context.Context, arg CreateActionParams) (Act
 		&i.ErrorMessage,
 		&i.CreatedAt,
 		&i.RolledBackAt,
+		&i.SnapshotsPrunedAt,
 	)
 	return i, err
 }
@@ -96,7 +97,8 @@ SELECT
     status,
     error_message,
     created_at,
-    rolled_back_at
+    rolled_back_at,
+    snapshots_pruned_at
 FROM actions
 WHERE run_id = $1
 ORDER BY seq_num ASC
@@ -126,6 +128,7 @@ func (q *Queries) ListActionsByRun(ctx context.Context, runID pgtype.UUID) ([]Ac
 			&i.ErrorMessage,
 			&i.CreatedAt,
 			&i.RolledBackAt,
+			&i.SnapshotsPrunedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -152,7 +155,8 @@ SELECT
     status,
     error_message,
     created_at,
-    rolled_back_at
+    rolled_back_at,
+    snapshots_pruned_at
 FROM actions
 WHERE run_id = $1
   AND status IN ('EXECUTED', 'ROLLBACK_FAILED')
@@ -184,6 +188,7 @@ func (q *Queries) ListRollbackCandidates(ctx context.Context, runID pgtype.UUID)
 			&i.ErrorMessage,
 			&i.CreatedAt,
 			&i.RolledBackAt,
+			&i.SnapshotsPrunedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -210,7 +215,8 @@ SELECT
     status,
     error_message,
     created_at,
-    rolled_back_at
+    rolled_back_at,
+    snapshots_pruned_at
 FROM actions
 WHERE run_id = $1
   AND seq_num > $2
@@ -248,10 +254,44 @@ func (q *Queries) ListRollbackCandidatesAfterSeq(ctx context.Context, arg ListRo
 			&i.ErrorMessage,
 			&i.CreatedAt,
 			&i.RolledBackAt,
+			&i.SnapshotsPrunedAt,
 		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTenantIDsWithUnprunedSnapshots = `-- name: ListTenantIDsWithUnprunedSnapshots :many
+SELECT DISTINCT r.tenant_id
+FROM runs r
+JOIN actions a ON a.run_id = r.id
+WHERE a.snapshots_pruned_at IS NULL
+  AND (
+      a.before_state_json IS NOT NULL
+      OR a.after_state_json IS NOT NULL
+      OR a.inverse_plan_json IS NOT NULL
+  )
+ORDER BY r.tenant_id ASC
+`
+
+func (q *Queries) ListTenantIDsWithUnprunedSnapshots(ctx context.Context) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, listTenantIDsWithUnprunedSnapshots)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var tenant_id pgtype.UUID
+		if err := rows.Scan(&tenant_id); err != nil {
+			return nil, err
+		}
+		items = append(items, tenant_id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -264,7 +304,7 @@ UPDATE actions
 SET status = 'ROLLBACK_FAILED',
     error_message = $2
 WHERE id = $1
-RETURNING id, run_id, seq_num, tool_name, adapter_name, classification, arguments_json, before_state_json, after_state_json, inverse_plan_json, status, error_message, created_at, rolled_back_at
+RETURNING id, run_id, seq_num, tool_name, adapter_name, classification, arguments_json, before_state_json, after_state_json, inverse_plan_json, status, error_message, created_at, rolled_back_at, snapshots_pruned_at
 `
 
 type MarkActionRollbackFailedParams struct {
@@ -290,6 +330,7 @@ func (q *Queries) MarkActionRollbackFailed(ctx context.Context, arg MarkActionRo
 		&i.ErrorMessage,
 		&i.CreatedAt,
 		&i.RolledBackAt,
+		&i.SnapshotsPrunedAt,
 	)
 	return i, err
 }
@@ -300,7 +341,7 @@ SET status = 'ROLLED_BACK',
     rolled_back_at = NOW(),
     error_message = NULL
 WHERE id = $1
-RETURNING id, run_id, seq_num, tool_name, adapter_name, classification, arguments_json, before_state_json, after_state_json, inverse_plan_json, status, error_message, created_at, rolled_back_at
+RETURNING id, run_id, seq_num, tool_name, adapter_name, classification, arguments_json, before_state_json, after_state_json, inverse_plan_json, status, error_message, created_at, rolled_back_at, snapshots_pruned_at
 `
 
 func (q *Queries) MarkActionRolledBack(ctx context.Context, id pgtype.UUID) (Action, error) {
@@ -321,6 +362,7 @@ func (q *Queries) MarkActionRolledBack(ctx context.Context, id pgtype.UUID) (Act
 		&i.ErrorMessage,
 		&i.CreatedAt,
 		&i.RolledBackAt,
+		&i.SnapshotsPrunedAt,
 	)
 	return i, err
 }
@@ -336,4 +378,35 @@ func (q *Queries) NextActionSeqNum(ctx context.Context, runID pgtype.UUID) (int3
 	var next_seq_num int32
 	err := row.Scan(&next_seq_num)
 	return next_seq_num, err
+}
+
+const pruneExpiredActionSnapshots = `-- name: PruneExpiredActionSnapshots :execrows
+UPDATE actions a
+SET before_state_json = NULL,
+    after_state_json = NULL,
+    inverse_plan_json = NULL,
+    snapshots_pruned_at = NOW()
+FROM runs r
+WHERE a.run_id = r.id
+  AND r.tenant_id = $1
+  AND a.created_at < $2
+  AND a.snapshots_pruned_at IS NULL
+  AND (
+      a.before_state_json IS NOT NULL
+      OR a.after_state_json IS NOT NULL
+      OR a.inverse_plan_json IS NOT NULL
+  )
+`
+
+type PruneExpiredActionSnapshotsParams struct {
+	TenantID  pgtype.UUID        `json:"tenantId"`
+	CreatedAt pgtype.Timestamptz `json:"createdAt"`
+}
+
+func (q *Queries) PruneExpiredActionSnapshots(ctx context.Context, arg PruneExpiredActionSnapshotsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, pruneExpiredActionSnapshots, arg.TenantID, arg.CreatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

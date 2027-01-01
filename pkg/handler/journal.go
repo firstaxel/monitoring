@@ -25,10 +25,28 @@ type JournalService interface {
 	ListAdapters() []adapter.Info
 }
 
+// StreamMetrics tracks active streaming RPC connections on JournalHandler.
+type StreamMetrics interface {
+	IncActiveStreams()
+	DecActiveStreams()
+}
+
+// JournalHandlerOption configures optional behavior on JournalHandler.
+type JournalHandlerOption func(*JournalHandler)
+
+// WithStreamMetrics installs an optional StreamMetrics gauge tracker for
+// WatchRun streams.
+func WithStreamMetrics(metrics StreamMetrics) JournalHandlerOption {
+	return func(h *JournalHandler) {
+		h.streamMetrics = metrics
+	}
+}
+
 // JournalHandler implements journal.v1.RunService over Connect-Go.
 type JournalHandler struct {
 	svc             JournalService
 	defaultTenantID string
+	streamMetrics   StreamMetrics
 }
 
 var (
@@ -37,11 +55,18 @@ var (
 )
 
 // NewJournalHandler creates a JournalHandler backed by svc with the given default tenant ID.
-func NewJournalHandler(svc JournalService, defaultTenantID string) *JournalHandler {
-	return &JournalHandler{
+func NewJournalHandler(svc JournalService, defaultTenantID string, opts ...JournalHandlerOption) *JournalHandler {
+	h := &JournalHandler{
 		svc:             svc,
 		defaultTenantID: defaultTenantID,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
+	}
+
+	return h
 }
 
 // ListRuns returns paginated runs with action summary counts.
@@ -49,7 +74,10 @@ func (h *JournalHandler) ListRuns(
 	ctx context.Context,
 	req *connect.Request[journalv1.ListRunsRequest],
 ) (*connect.Response[journalv1.ListRunsResponse], error) {
-	tenantID := resolveTenantID(req.Msg.TenantId, h.defaultTenantID)
+	tenantID, err := resolveTenantID(ctx, req.Msg.TenantId, h.defaultTenantID)
+	if err != nil {
+		return nil, err
+	}
 
 	runs, err := h.svc.ListRuns(ctx, tenantID, req.Msg.GetLimit(), req.Msg.GetOffset())
 	if err != nil {
@@ -71,7 +99,10 @@ func (h *JournalHandler) GetRun(
 	ctx context.Context,
 	req *connect.Request[journalv1.GetRunRequest],
 ) (*connect.Response[journalv1.GetRunResponse], error) {
-	tenantID := resolveTenantID(req.Msg.TenantId, h.defaultTenantID)
+	tenantID, err := resolveTenantID(ctx, req.Msg.TenantId, h.defaultTenantID)
+	if err != nil {
+		return nil, err
+	}
 
 	run, err := h.svc.GetRun(ctx, tenantID, req.Msg.GetRunId())
 	if err != nil {
@@ -88,7 +119,10 @@ func (h *JournalHandler) ListActions(
 	ctx context.Context,
 	req *connect.Request[journalv1.ListActionsRequest],
 ) (*connect.Response[journalv1.ListActionsResponse], error) {
-	tenantID := resolveTenantID(req.Msg.TenantId, h.defaultTenantID)
+	tenantID, err := resolveTenantID(ctx, req.Msg.TenantId, h.defaultTenantID)
+	if err != nil {
+		return nil, err
+	}
 
 	actions, err := h.svc.ListActions(ctx, tenantID, req.Msg.GetRunId())
 	if err != nil {
@@ -112,7 +146,10 @@ func (h *JournalHandler) WatchRun(
 	req *connect.Request[journalv1.WatchRunRequest],
 	stream *connect.ServerStream[journalv1.WatchRunResponse],
 ) error {
-	tenantID := resolveTenantID(req.Msg.TenantId, h.defaultTenantID)
+	tenantID, err := resolveTenantID(ctx, req.Msg.TenantId, h.defaultTenantID)
+	if err != nil {
+		return err
+	}
 	runID := req.Msg.GetRunId()
 
 	events, unsubscribe, err := h.svc.SubscribeRun(ctx, tenantID, runID)
@@ -120,6 +157,11 @@ func (h *JournalHandler) WatchRun(
 		return toConnectError(ctx, err)
 	}
 	defer unsubscribe()
+
+	if h.streamMetrics != nil {
+		h.streamMetrics.IncActiveStreams()
+		defer h.streamMetrics.DecActiveStreams()
+	}
 
 	// Emit the current run snapshot immediately after subscribing so HTTP
 	// response headers flush right away and Connect/gRPC clients do not block
@@ -190,7 +232,10 @@ func (h *JournalHandler) RollbackRun(
 	ctx context.Context,
 	req *connect.Request[journalv1.RollbackRunRequest],
 ) (*connect.Response[journalv1.RollbackResponse], error) {
-	tenantID := resolveTenantID(req.Msg.TenantId, h.defaultTenantID)
+	tenantID, err := resolveTenantID(ctx, req.Msg.TenantId, h.defaultTenantID)
+	if err != nil {
+		return nil, err
+	}
 
 	result, err := h.svc.RollbackRun(ctx, tenantID, req.Msg.GetRunId())
 	if err != nil {
@@ -206,7 +251,10 @@ func (h *JournalHandler) RollbackToSeq(
 	ctx context.Context,
 	req *connect.Request[journalv1.RollbackToSeqRequest],
 ) (*connect.Response[journalv1.RollbackResponse], error) {
-	tenantID := resolveTenantID(req.Msg.TenantId, h.defaultTenantID)
+	tenantID, err := resolveTenantID(ctx, req.Msg.TenantId, h.defaultTenantID)
+	if err != nil {
+		return nil, err
+	}
 
 	result, err := h.svc.RollbackToSeq(ctx, tenantID, req.Msg.GetRunId(), req.Msg.GetTargetSeqNum())
 	if err != nil {
@@ -221,7 +269,10 @@ func (h *JournalHandler) GetDashboardStats(
 	ctx context.Context,
 	req *connect.Request[journalv1.GetDashboardStatsRequest],
 ) (*connect.Response[journalv1.GetDashboardStatsResponse], error) {
-	tenantID := resolveTenantID(req.Msg.TenantId, h.defaultTenantID)
+	tenantID, err := resolveTenantID(ctx, req.Msg.TenantId, h.defaultTenantID)
+	if err != nil {
+		return nil, err
+	}
 
 	stats, err := h.svc.GetDashboardStats(ctx, tenantID)
 	if err != nil {

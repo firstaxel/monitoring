@@ -9,33 +9,62 @@ BUF := go run github.com/bufbuild/buf/cmd/buf@$(BUF_VERSION)
 GOOSE_VERSION := v3.29.0
 GOOSE_BIN := go run github.com/pressly/goose/v3/cmd/goose@$(GOOSE_VERSION)
 GOOSE := $(GOOSE_BIN) -dir pkg/db/migrations
+GOOSE_AUTH := $(GOOSE_BIN) -dir pkg/db/auth/migrations
 GOOSE_POLICY := $(GOOSE_BIN) -dir pkg/db/policy/migrations
 GOOSE_JOURNAL := $(GOOSE_BIN) -dir pkg/db/journal/migrations
+GOOSE_NOTIFICATION := $(GOOSE_BIN) -dir pkg/db/notification/migrations
+GOOSE_BILLING := $(GOOSE_BIN) -dir pkg/db/billing/migrations
 # Takes database URLs from the environment, or from .env when unset there, as
 # the application does.
 LOAD_ENV := [ ! -f .env ] || { set -a; . ./.env; set +a; }
 LOAD_DATABASE_URL := [ -n "$$DATABASE_URL" ] || { $(LOAD_ENV); };
+LOAD_AUTH_DATABASE_URL := if [ -z "$$AUTH_DATABASE_URL" ]; then [ -n "$$DATABASE_URL" ] || { $(LOAD_ENV); }; AUTH_DATABASE_URL="$${AUTH_DATABASE_URL:-$$DATABASE_URL}"; fi;
 LOAD_POLICY_DATABASE_URL := if [ -z "$$POLICY_DATABASE_URL" ]; then [ -n "$$DATABASE_URL" ] || { $(LOAD_ENV); }; POLICY_DATABASE_URL="$${POLICY_DATABASE_URL:-$$DATABASE_URL}"; fi;
 LOAD_JOURNAL_DATABASE_URL := if [ -z "$$JOURNAL_DATABASE_URL" ]; then [ -n "$$DATABASE_URL" ] || { $(LOAD_ENV); }; JOURNAL_DATABASE_URL="$${JOURNAL_DATABASE_URL:-$$DATABASE_URL}"; fi;
+LOAD_NOTIFICATION_DATABASE_URL := if [ -z "$$NOTIFICATION_DATABASE_URL" ]; then [ -n "$$DATABASE_URL" ] || { $(LOAD_ENV); }; NOTIFICATION_DATABASE_URL="$${NOTIFICATION_DATABASE_URL:-$$DATABASE_URL}"; fi;
+LOAD_BILLING_DATABASE_URL := if [ -z "$$BILLING_DATABASE_URL" ]; then [ -n "$$DATABASE_URL" ] || { $(LOAD_ENV); }; BILLING_DATABASE_URL="$${BILLING_DATABASE_URL:-$$DATABASE_URL}"; fi;
 
 .DEFAULT_GOAL := help
 
 .PHONY: help
 help: ## Show available targets
-	@awk 'BEGIN { FS = ":.*## " } /^[a-zA-Z_-]+:.*## / { printf "  %-20s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+	@awk 'BEGIN { FS = ":.*## " } /^[a-zA-Z_-]+:.*## / { printf "  %-24s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
-.PHONY: dev build build-server build-cli generate proto fix format lint test
+.PHONY: dev build build-all build-server build-cli build-auth build-policy build-journal build-notification build-billing build-worker build-gateway generate proto fix format lint test
 
 dev: ## Run the application
 	go run ./cmd/monitoring
 
-build: build-server build-cli ## Compile server and CLI binaries to bin/
+build: build-all ## Compile all service and CLI binaries to bin/
 
-build-server: ## Compile the server binary to bin/monitoring
+build-all: build-server build-cli build-auth build-policy build-journal build-notification build-billing build-worker build-gateway ## Compile all binaries to bin/
+
+build-server: ## Compile the legacy server binary to bin/monitoring
 	go build -trimpath -o bin/monitoring ./cmd/monitoring
 
 build-cli: ## Compile the CLI binary to bin/$(CLI_NAME)
 	go build -trimpath -o bin/$(CLI_NAME) ./cmd/agent-undo
+
+build-auth: ## Compile the auth service binary to bin/auth
+	go build -trimpath -o bin/auth ./cmd/auth
+
+build-policy: ## Compile the policy service binary to bin/policy
+	go build -trimpath -o bin/policy ./cmd/policy
+
+build-journal: ## Compile the journal service binary to bin/journal
+	go build -trimpath -o bin/journal ./cmd/journal
+
+build-notification: ## Compile the notification service binary to bin/notification
+	go build -trimpath -o bin/notification ./cmd/notification
+
+build-billing: ## Compile the billing service binary to bin/billing
+	go build -trimpath -o bin/billing ./cmd/billing
+
+build-worker: ## Compile the worker binary to bin/worker
+	go build -trimpath -o bin/worker ./cmd/worker
+
+build-gateway: ## Compile the gateway binary to bin/gateway
+	go build -trimpath -o bin/gateway ./cmd/gateway
 
 generate: proto ## Run code generation
 	go generate ./...
@@ -75,9 +104,12 @@ db: ## Start only PostgreSQL on localhost:5433
 db-down: ## Stop PostgreSQL
 	$(DOCKER) compose stop postgres
 
-.PHONY: migrate migrate-policy migrate-journal migrate-down migrate-policy-down migrate-journal-down migrate-new migrate-policy-new migrate-journal-new
+.PHONY: migrate migrate-auth migrate-policy migrate-journal migrate-notification migrate-billing migrate-down migrate-auth-down migrate-policy-down migrate-journal-down migrate-notification-down migrate-billing-down migrate-new migrate-auth-new migrate-policy-new migrate-journal-new migrate-notification-new migrate-billing-new
 
-migrate: migrate-policy migrate-journal ## Apply all migrations
+migrate: migrate-auth migrate-policy migrate-journal migrate-notification migrate-billing ## Apply all migrations
+
+migrate-auth: ## Apply auth_db migrations
+	@$(LOAD_AUTH_DATABASE_URL) $(GOOSE_AUTH) postgres "$$AUTH_DATABASE_URL" up
 
 migrate-policy: ## Apply policy_db migrations
 	@$(LOAD_POLICY_DATABASE_URL) $(GOOSE_POLICY) postgres "$$POLICY_DATABASE_URL" up
@@ -85,7 +117,16 @@ migrate-policy: ## Apply policy_db migrations
 migrate-journal: ## Apply journal_db migrations
 	@$(LOAD_JOURNAL_DATABASE_URL) $(GOOSE_JOURNAL) postgres "$$JOURNAL_DATABASE_URL" up
 
-migrate-down: migrate-policy-down migrate-journal-down ## Roll back the last migration in both databases
+migrate-notification: ## Apply notification_db migrations
+	@$(LOAD_NOTIFICATION_DATABASE_URL) $(GOOSE_NOTIFICATION) postgres "$$NOTIFICATION_DATABASE_URL" up
+
+migrate-billing: ## Apply billing_db migrations
+	@$(LOAD_BILLING_DATABASE_URL) $(GOOSE_BILLING) postgres "$$BILLING_DATABASE_URL" up
+
+migrate-down: migrate-auth-down migrate-policy-down migrate-journal-down migrate-notification-down migrate-billing-down ## Roll back the last migration in all databases
+
+migrate-auth-down: ## Roll back the last auth_db migration
+	@$(LOAD_AUTH_DATABASE_URL) $(GOOSE_AUTH) postgres "$$AUTH_DATABASE_URL" down
 
 migrate-policy-down: ## Roll back the last policy_db migration
 	@$(LOAD_POLICY_DATABASE_URL) $(GOOSE_POLICY) postgres "$$POLICY_DATABASE_URL" down
@@ -93,9 +134,19 @@ migrate-policy-down: ## Roll back the last policy_db migration
 migrate-journal-down: ## Roll back the last journal_db migration
 	@$(LOAD_JOURNAL_DATABASE_URL) $(GOOSE_JOURNAL) postgres "$$JOURNAL_DATABASE_URL" down
 
+migrate-notification-down: ## Roll back the last notification_db migration
+	@$(LOAD_NOTIFICATION_DATABASE_URL) $(GOOSE_NOTIFICATION) postgres "$$NOTIFICATION_DATABASE_URL" down
+
+migrate-billing-down: ## Roll back the last billing_db migration
+	@$(LOAD_BILLING_DATABASE_URL) $(GOOSE_BILLING) postgres "$$BILLING_DATABASE_URL" down
+
 migrate-new: ## Create a migration (make migrate-new name=create_users)
 	@test -n "$(name)" || { echo "usage: make migrate-new name=<migration_name>"; exit 1; }
 	$(GOOSE) create $(name) sql
+
+migrate-auth-new: ## Create an auth_db migration (make migrate-auth-new name=...)
+	@test -n "$(name)" || { echo "usage: make migrate-auth-new name=<migration_name>"; exit 1; }
+	$(GOOSE_AUTH) create $(name) sql
 
 migrate-policy-new: ## Create a policy_db migration (make migrate-policy-new name=...)
 	@test -n "$(name)" || { echo "usage: make migrate-policy-new name=<migration_name>"; exit 1; }
@@ -104,3 +155,11 @@ migrate-policy-new: ## Create a policy_db migration (make migrate-policy-new nam
 migrate-journal-new: ## Create a journal_db migration (make migrate-journal-new name=...)
 	@test -n "$(name)" || { echo "usage: make migrate-journal-new name=<migration_name>"; exit 1; }
 	$(GOOSE_JOURNAL) create $(name) sql
+
+migrate-notification-new: ## Create a notification_db migration (make migrate-notification-new name=...)
+	@test -n "$(name)" || { echo "usage: make migrate-notification-new name=<migration_name>"; exit 1; }
+	$(GOOSE_NOTIFICATION) create $(name) sql
+
+migrate-billing-new: ## Create a billing_db migration (make migrate-billing-new name=...)
+	@test -n "$(name)" || { echo "usage: make migrate-billing-new name=<migration_name>"; exit 1; }
+	$(GOOSE_BILLING) create $(name) sql

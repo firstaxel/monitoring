@@ -4,18 +4,25 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	null "github.com/aarondl/null/v9"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/firstaxel/monitoring/pkg/adapter"
+	"github.com/firstaxel/monitoring/pkg/apperr"
 	"github.com/firstaxel/monitoring/pkg/db"
 	policysqlc "github.com/firstaxel/monitoring/pkg/db/policy/sqlc"
+	"github.com/firstaxel/monitoring/pkg/events"
 	"github.com/firstaxel/monitoring/pkg/policy"
+	"github.com/firstaxel/monitoring/pkg/secretbox"
 )
 
 // PolicyRepository defines the policy_db data access methods required by
@@ -23,6 +30,10 @@ import (
 type PolicyRepository interface {
 	GetPolicy(ctx context.Context, tenantID pgtype.UUID) (policysqlc.Policy, error)
 	ListPolicyVersions(ctx context.Context, tenantID pgtype.UUID) ([]policysqlc.PolicyVersion, error)
+	UpsertConnectorSecret(ctx context.Context, arg policysqlc.UpsertConnectorSecretParams) (policysqlc.ConnectorSecret, error)
+	GetConnectorSecret(ctx context.Context, arg policysqlc.GetConnectorSecretParams) (policysqlc.ConnectorSecret, error)
+	ListConnectorSecretNames(ctx context.Context, orgID pgtype.UUID) ([]string, error)
+	DeleteConnectorSecret(ctx context.Context, arg policysqlc.DeleteConnectorSecretParams) (int64, error)
 	InTx(ctx context.Context, fn func(policysqlc.Querier) error) error
 }
 
@@ -70,28 +81,241 @@ type TestPolicyResult struct {
 	MatchedAdapter string
 }
 
-// PolicyService manages tenant tool-classification policies and version history
-// backed exclusively by policy_db.
+// PolicyOption configures optional dependencies on PolicyService.
+type PolicyOption func(*PolicyService)
+
+// WithEncryptionKey installs the 32-byte AES-256-GCM key used to encrypt and
+// decrypt per-organization connector_secrets rows.
+func WithEncryptionKey(key []byte) PolicyOption {
+	return func(s *PolicyService) {
+		s.keyMu.Lock()
+		s.encryptionKey = slices.Clone(key)
+		s.keyMu.Unlock()
+	}
+}
+
+// WithPolicyEventBus installs an optional event bus used to publish
+// PolicyUpdatedEvent messages on UpdatePolicy. Publish errors are logged and
+// never fail policy updates.
+func WithPolicyEventBus(bus events.Bus) PolicyOption {
+	return func(s *PolicyService) {
+		s.busMu.Lock()
+		s.bus = bus
+		s.busMu.Unlock()
+	}
+}
+
+// PolicyService manages tenant tool-classification policies, version history,
+// and encrypted per-organization connector secrets backed exclusively by policy_db.
 type PolicyService struct {
 	repo     PolicyRepository
 	fallback *policy.Engine
 	adapters *adapter.Registry
+
+	busMu sync.RWMutex
+	bus   events.Bus
+
+	keyMu         sync.RWMutex
+	encryptionKey []byte
 }
 
 var _ PolicyProvider = (*PolicyService)(nil)
 
 // NewPolicyService creates a PolicyService backed by repo, falling back to
 // fallback (or policy.NewDefault() when nil) when a tenant has no stored policy.
-func NewPolicyService(repo PolicyRepository, fallback *policy.Engine, adapters *adapter.Registry) *PolicyService {
+func NewPolicyService(repo PolicyRepository, fallback *policy.Engine, adapters *adapter.Registry, opts ...PolicyOption) *PolicyService {
 	if fallback == nil {
 		fallback = policy.NewDefault()
 	}
 
-	return &PolicyService{
+	svc := &PolicyService{
 		repo:     repo,
 		fallback: fallback,
 		adapters: adapters,
 	}
+
+	for _, opt := range opts {
+		if opt != nil {
+			opt(svc)
+		}
+	}
+
+	return svc
+}
+
+// SetEncryptionKey validates and updates the AES-256-GCM key used for
+// connector_secrets encryption and decryption.
+func (s *PolicyService) SetEncryptionKey(key []byte) error {
+	if len(key) != secretbox.KeySize {
+		return fmt.Errorf("policy: encryption key must be %d bytes, got %d", secretbox.KeySize, len(key))
+	}
+
+	s.keyMu.Lock()
+	s.encryptionKey = slices.Clone(key)
+	s.keyMu.Unlock()
+
+	return nil
+}
+
+// SetConnectorSecret encrypts and stores a named connector secret for orgID.
+// Secret plaintext values are never logged.
+func (s *PolicyService) SetConnectorSecret(ctx context.Context, orgID, name, plaintext string) error {
+	oid, err := parseUUID("org_id", orgID)
+	if err != nil {
+		return err
+	}
+
+	secretName := strings.TrimSpace(name)
+	if secretName == "" {
+		return validationError("secret name is required")
+	}
+
+	if plaintext == "" {
+		return validationError("secret value is required")
+	}
+
+	key, err := s.requireEncryptionKey()
+	if err != nil {
+		return err
+	}
+
+	ciphertext, err := secretbox.Encrypt(key, []byte(plaintext))
+	if err != nil {
+		return fmt.Errorf("encrypt connector secret: %w", err)
+	}
+
+	if _, err := s.repo.UpsertConnectorSecret(ctx, policysqlc.UpsertConnectorSecretParams{
+		OrgID:      oid,
+		Name:       secretName,
+		Ciphertext: ciphertext,
+	}); err != nil {
+		return fmt.Errorf("upsert connector secret: %w", err)
+	}
+
+	slog.InfoContext(ctx, "connector secret stored",
+		slog.String("org_id", formatUUID(oid)),
+		slog.String("secret_name", secretName),
+	)
+
+	return nil
+}
+
+// ListConnectorSecretNames returns the sorted names of stored connector secrets
+// for orgID without decrypting or returning secret values.
+func (s *PolicyService) ListConnectorSecretNames(ctx context.Context, orgID string) ([]string, error) {
+	oid, err := parseUUID("org_id", orgID)
+	if err != nil {
+		return nil, err
+	}
+
+	names, err := s.repo.ListConnectorSecretNames(ctx, oid)
+	if err != nil {
+		return nil, fmt.Errorf("list connector secret names: %w", err)
+	}
+
+	return names, nil
+}
+
+// DeleteConnectorSecret removes a named connector secret for orgID.
+func (s *PolicyService) DeleteConnectorSecret(ctx context.Context, orgID, name string) error {
+	oid, err := parseUUID("org_id", orgID)
+	if err != nil {
+		return err
+	}
+
+	secretName := strings.TrimSpace(name)
+	if secretName == "" {
+		return validationError("secret name is required")
+	}
+
+	affected, err := s.repo.DeleteConnectorSecret(ctx, policysqlc.DeleteConnectorSecretParams{
+		OrgID: oid,
+		Name:  secretName,
+	})
+	if err != nil {
+		return fmt.Errorf("delete connector secret: %w", err)
+	}
+	if affected == 0 {
+		return notFoundError("connector secret not found")
+	}
+
+	slog.InfoContext(ctx, "connector secret deleted",
+		slog.String("org_id", formatUUID(oid)),
+		slog.String("secret_name", secretName),
+	)
+
+	return nil
+}
+
+// ResolveConnectorSecret loads and decrypts a named connector secret for orgID.
+// Decrypted values are never logged.
+func (s *PolicyService) ResolveConnectorSecret(ctx context.Context, orgID, name string) (string, error) {
+	oid, err := parseUUID("org_id", orgID)
+	if err != nil {
+		return "", err
+	}
+
+	secretName := strings.TrimSpace(name)
+	if secretName == "" {
+		return "", validationError("secret name is required")
+	}
+
+	key, err := s.requireEncryptionKey()
+	if err != nil {
+		return "", err
+	}
+
+	row, err := s.repo.GetConnectorSecret(ctx, policysqlc.GetConnectorSecretParams{
+		OrgID: oid,
+		Name:  secretName,
+	})
+	if err != nil {
+		if db.IsNotFound(err) {
+			return "", notFoundError("connector secret not found")
+		}
+
+		return "", fmt.Errorf("get connector secret: %w", err)
+	}
+
+	plaintext, err := secretbox.Decrypt(key, row.Ciphertext)
+	if err != nil {
+		return "", fmt.Errorf("decrypt connector secret: %w", err)
+	}
+
+	return string(plaintext), nil
+}
+
+// ConnectorSecretResolver returns an adapter.SecretResolver backed by s.
+func (s *PolicyService) ConnectorSecretResolver() adapter.SecretResolver {
+	return policySecretResolver{svc: s}
+}
+
+type policySecretResolver struct {
+	svc *PolicyService
+}
+
+func (r policySecretResolver) Resolve(ctx context.Context, orgID, name string) (string, error) {
+	if r.svc == nil {
+		return "", errors.New("policy: secret resolver service is nil")
+	}
+
+	return r.svc.ResolveConnectorSecret(ctx, orgID, name)
+}
+
+func (s *PolicyService) requireEncryptionKey() ([]byte, error) {
+	s.keyMu.RLock()
+	key := s.encryptionKey
+	s.keyMu.RUnlock()
+
+	if len(key) == 0 {
+		return nil, apperr.New(http.StatusServiceUnavailable, "encryption key is not configured", apperr.ErrValidation)
+	}
+
+	if len(key) != secretbox.KeySize {
+		return nil, fmt.Errorf("policy: encryption key must be %d bytes, got %d", secretbox.KeySize, len(key))
+	}
+
+	return key, nil
 }
 
 // GetPolicy returns the active policy for tenantID, falling back to the
@@ -187,8 +411,19 @@ func (s *PolicyService) UpdatePolicy(ctx context.Context, req UpdatePolicyReques
 		return Policy{}, err
 	}
 
+	tenantIDStr := formatUUID(tid)
+	versionIDStr := formatUUID(versionID)
+
+	publishBestEffort(ctx, s.eventBus(), tenantIDStr, events.SubjectPolicyUpdated, func(env events.Envelope) any {
+		return events.PolicyUpdatedEvent{
+			Envelope: env,
+			PolicyID: versionIDStr,
+			Version:  int64(updated.Version),
+		}
+	})
+
 	slog.InfoContext(ctx, "policy updated",
-		slog.String("tenant_id", formatUUID(tid)),
+		slog.String("tenant_id", tenantIDStr),
 		slog.Int("version", int(updated.Version)),
 	)
 
@@ -199,6 +434,13 @@ func (s *PolicyService) UpdatePolicy(ctx context.Context, req UpdatePolicyReques
 		UpdatedAt:  timestampToTime(updated.UpdatedAt),
 		IsDefault:  false,
 	}, nil
+}
+
+func (s *PolicyService) eventBus() events.Bus {
+	s.busMu.RLock()
+	defer s.busMu.RUnlock()
+
+	return s.bus
 }
 
 // ListPolicyVersions returns historical policy versions for tenantID ordered by

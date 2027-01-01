@@ -7,11 +7,16 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	null "github.com/aarondl/null/v9"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/firstaxel/monitoring/pkg/adapter"
 	"github.com/firstaxel/monitoring/pkg/db"
 	journalsqlc "github.com/firstaxel/monitoring/pkg/db/journal/sqlc"
+	"github.com/firstaxel/monitoring/pkg/events"
 	"github.com/firstaxel/monitoring/pkg/policy"
 )
 
@@ -113,15 +118,55 @@ type RunEvent struct {
 	OccurredAt time.Time
 }
 
+// RunQuotaEnforcer optionally checks whether an organization may start a new
+// monitored run. It is intentionally invoked only in StartRun so already-
+// executed tool actions and rollbacks are never blocked by quota.
+type RunQuotaEnforcer interface {
+	CheckStartRun(ctx context.Context, orgID string) error
+}
+
+// RecordRemoteActionRequest contains the inputs for persisting an action
+// intercepted on a remote agent-undo proxy client.
+type RecordRemoteActionRequest struct {
+	TenantID        string
+	RunID           string
+	ToolName        string
+	AdapterName     string
+	Classification  string
+	ArgumentsJSON   json.RawMessage
+	BeforeStateJSON json.RawMessage
+	AfterStateJSON  json.RawMessage
+	InversePlanJSON json.RawMessage
+	Status          string
+	ErrorMessage    *string
+}
+
+// JournalMetrics records domain metrics for intercepted actions and rollbacks.
+type JournalMetrics interface {
+	RecordAction(classification, status, adapter string)
+	RecordInterceptDuration(adapter, classification string, d time.Duration)
+	RecordRollback(status, adapter string)
+}
+
 // JournalService owns run lifecycle, action interception, rollback execution,
 // live WatchRun subscriptions, and journal queries backed exclusively by
 // journal_db.
 type JournalService struct {
-	repo       JournalRepository
-	policies   PolicyProvider
-	adapters   *adapter.Registry
-	notifier   runEventNotifier
-	instanceID string
+	repo                       JournalRepository
+	policies                   PolicyProvider
+	adapters                   *adapter.Registry
+	notifier                   runEventNotifier
+	metrics                    JournalMetrics
+	instanceID                 string
+	disableServerLocalAdapters atomic.Bool
+
+	quotaMu       sync.RWMutex
+	quotaEnforcer RunQuotaEnforcer
+
+	busMu sync.RWMutex
+	bus   events.Bus
+
+	rollbackLeaseTTL time.Duration
 
 	subMu          sync.RWMutex
 	subscribers    map[string]map[chan RunEvent]struct{}
@@ -130,8 +175,59 @@ type JournalService struct {
 	listenerReady  chan struct{}
 }
 
+// JournalOption configures optional behavior on JournalService.
+type JournalOption func(*JournalService)
+
+// WithDisableServerLocalAdapters prevents server-side rollbacks from executing
+// host-local filesystem inverse plans, recording those steps as
+// RollbackStepSkippedClientOnly instead.
+func WithDisableServerLocalAdapters(disabled bool) JournalOption {
+	return func(s *JournalService) {
+		s.disableServerLocalAdapters.Store(disabled)
+	}
+}
+
+// WithQuotaEnforcer installs an optional RunQuotaEnforcer checked only in
+// StartRun before creating a new run.
+func WithQuotaEnforcer(enforcer RunQuotaEnforcer) JournalOption {
+	return func(s *JournalService) {
+		s.quotaMu.Lock()
+		s.quotaEnforcer = enforcer
+		s.quotaMu.Unlock()
+	}
+}
+
+// WithJournalEventBus installs an optional event bus for publishing run
+// lifecycle, ActionRecordedEvent, and RollbackEvent messages. Publish errors
+// are logged and never fail runs, actions, or rollbacks.
+func WithJournalEventBus(bus events.Bus) JournalOption {
+	return func(s *JournalService) {
+		s.busMu.Lock()
+		s.bus = bus
+		s.busMu.Unlock()
+	}
+}
+
+// WithJournalMetrics installs an optional JournalMetrics collector for
+// action, intercept-duration, and rollback Prometheus metrics.
+func WithJournalMetrics(metrics JournalMetrics) JournalOption {
+	return func(s *JournalService) {
+		s.metrics = metrics
+	}
+}
+
+// WithRollbackLeaseTTL configures the inactivity TTL for remote rollback leases.
+// Non-positive values keep the default TTL (5 minutes).
+func WithRollbackLeaseTTL(ttl time.Duration) JournalOption {
+	return func(s *JournalService) {
+		if ttl > 0 {
+			s.rollbackLeaseTTL = ttl
+		}
+	}
+}
+
 // NewJournalService creates a JournalService backed by repo, policies, and adapters.
-func NewJournalService(repo JournalRepository, policies PolicyProvider, adapters *adapter.Registry) *JournalService {
+func NewJournalService(repo JournalRepository, policies PolicyProvider, adapters *adapter.Registry, opts ...JournalOption) *JournalService {
 	var notifier runEventNotifier
 	if n, ok := repo.(runEventNotifier); ok {
 		notifier = n
@@ -144,20 +240,59 @@ func NewJournalService(repo JournalRepository, policies PolicyProvider, adapters
 		instanceID = fmt.Sprintf("inst-%d", time.Now().UnixNano())
 	}
 
-	return &JournalService{
-		repo:        repo,
-		policies:    policies,
-		adapters:    adapters,
-		notifier:    notifier,
-		instanceID:  instanceID,
-		subscribers: make(map[string]map[chan RunEvent]struct{}),
+	svc := &JournalService{
+		repo:             repo,
+		policies:         policies,
+		adapters:         adapters,
+		notifier:         notifier,
+		instanceID:       instanceID,
+		rollbackLeaseTTL: defaultRollbackLeaseTTL,
+		subscribers:      make(map[string]map[chan RunEvent]struct{}),
 	}
+
+	for _, opt := range opts {
+		if opt != nil {
+			opt(svc)
+		}
+	}
+
+	return svc
+}
+
+// SetAllowServerLocalAdapters controls whether server-side rollbacks may
+// execute host-local adapters such as filesystem.
+func (s *JournalService) SetAllowServerLocalAdapters(allow bool) {
+	s.disableServerLocalAdapters.Store(!allow)
+}
+
+// SetQuotaEnforcer sets or clears the optional RunQuotaEnforcer checked in
+// StartRun.
+func (s *JournalService) SetQuotaEnforcer(enforcer RunQuotaEnforcer) {
+	s.quotaMu.Lock()
+	s.quotaEnforcer = enforcer
+	s.quotaMu.Unlock()
+}
+
+func (s *JournalService) checkStartRunQuota(ctx context.Context, orgID string) error {
+	s.quotaMu.RLock()
+	enforcer := s.quotaEnforcer
+	s.quotaMu.RUnlock()
+
+	if enforcer == nil {
+		return nil
+	}
+
+	return enforcer.CheckStartRun(ctx, orgID)
 }
 
 // StartRun creates a new ACTIVE run in journal_db and publishes its creation event.
 func (s *JournalService) StartRun(ctx context.Context, req StartRunRequest) (Run, error) {
 	tid, err := parseUUID("tenant_id", req.TenantID)
 	if err != nil {
+		return Run{}, err
+	}
+
+	if err := s.checkStartRunQuota(ctx, formatUUID(tid)); err != nil {
 		return Run{}, err
 	}
 
@@ -185,6 +320,7 @@ func (s *JournalService) StartRun(ctx context.Context, req StartRunRequest) (Run
 
 	run := runFromRow(row)
 	s.publishRun(ctx, run)
+	s.publishRunLifecycleEvent(ctx, events.SubjectRunStarted, run)
 
 	slog.InfoContext(ctx, "run started",
 		slog.String("run_id", run.ID),
@@ -194,6 +330,100 @@ func (s *JournalService) StartRun(ctx context.Context, req StartRunRequest) (Run
 	)
 
 	return run, nil
+}
+
+// RecordRemoteAction verifies run ownership, atomically assigns seq_num,
+// persists an action reported by a remote agent-undo proxy client, and
+// publishes a WatchRun action event. Quota is intentionally never checked here
+// so mutations that already executed downstream are always recorded.
+func (s *JournalService) RecordRemoteAction(ctx context.Context, req RecordRemoteActionRequest) (Action, error) {
+	tid, err := parseUUID("tenant_id", req.TenantID)
+	if err != nil {
+		return Action{}, err
+	}
+
+	rid, err := parseUUID("run_id", req.RunID)
+	if err != nil {
+		return Action{}, err
+	}
+
+	toolName := strings.TrimSpace(req.ToolName)
+	if toolName == "" {
+		return Action{}, validationError("tool_name is required")
+	}
+
+	adapterName := strings.TrimSpace(req.AdapterName)
+	if adapterName == "" {
+		return Action{}, validationError("adapter_name is required")
+	}
+
+	classification := policy.Classification(strings.ToUpper(strings.TrimSpace(req.Classification)))
+	if !classification.Valid() {
+		return Action{}, validationError(fmt.Sprintf("invalid classification %q", req.Classification))
+	}
+
+	status := strings.ToUpper(strings.TrimSpace(req.Status))
+	if !isValidActionStatus(status) {
+		return Action{}, validationError(fmt.Sprintf("invalid action status %q", req.Status))
+	}
+
+	args, err := normalizeJSONArgs(req.ArgumentsJSON)
+	if err != nil {
+		return Action{}, err
+	}
+
+	if _, err := s.repo.GetRun(ctx, journalsqlc.GetRunParams{
+		ID:       rid,
+		TenantID: tid,
+	}); err != nil {
+		if db.IsNotFound(err) {
+			return Action{}, notFoundError("run not found")
+		}
+
+		return Action{}, fmt.Errorf("verify run for remote action: %w", err)
+	}
+
+	saveCtx, cancel := persistContext(ctx)
+	defer cancel()
+
+	var errMsg null.String
+	if req.ErrorMessage != nil {
+		errMsg = null.StringFrom(*req.ErrorMessage)
+	}
+
+	action, err := s.persistAction(saveCtx, actionRecordParams{
+		runID:           rid,
+		toolName:        toolName,
+		adapterName:     adapterName,
+		classification:  classification,
+		argumentsJSON:   args,
+		beforeStateJSON: sanitizeOptionalJSON(req.BeforeStateJSON),
+		afterStateJSON:  sanitizeOptionalJSON(req.AfterStateJSON),
+		inversePlanJSON: sanitizeOptionalJSON(req.InversePlanJSON),
+		status:          status,
+		errorMessage:    errMsg,
+	})
+	if err != nil {
+		return Action{}, err
+	}
+
+	s.recordActionMetric(action.Classification, action.Status, action.AdapterName)
+	s.publishAction(saveCtx, action)
+	s.publishActionRecordedEvent(saveCtx, formatUUID(tid), action)
+
+	return action, nil
+}
+
+func isValidActionStatus(status string) bool {
+	switch status {
+	case ActionStatusExecuted,
+		ActionStatusBlocked,
+		ActionStatusDryRun,
+		ActionStatusFailed:
+		return true
+	default:
+		return false
+	}
 }
 
 // CompleteRun transitions an ACTIVE run to COMPLETED. Runs that have already
@@ -246,6 +476,34 @@ func (s *JournalService) CompleteRun(ctx context.Context, tenantID, runID string
 		}
 	}()
 
+	hasLease, err := s.repo.HasActiveRollbackLeaseForRun(ctx, journalsqlc.HasActiveRollbackLeaseForRunParams{
+		RunID:     rid,
+		ExpiresAt: pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true},
+	})
+	if err != nil {
+		return Run{}, fmt.Errorf("check active rollback lease: %w", err)
+	}
+	if hasLease {
+		current, getErr := s.repo.GetRun(ctx, journalsqlc.GetRunParams{
+			ID:       rid,
+			TenantID: tid,
+		})
+		if getErr != nil {
+			if db.IsNotFound(getErr) {
+				return Run{}, notFoundError("run not found")
+			}
+
+			return Run{}, fmt.Errorf("get run while remote rollback lease is active: %w", getErr)
+		}
+
+		slog.InfoContext(ctx, "skipping run completion while remote rollback lease is active",
+			slog.String("run_id", canonicalRunID),
+			slog.String("tenant_id", formatUUID(tid)),
+		)
+
+		return s.hydrateRun(ctx, current), nil
+	}
+
 	current, err := s.repo.GetRun(ctx, journalsqlc.GetRunParams{
 		ID:       rid,
 		TenantID: tid,
@@ -277,6 +535,7 @@ func (s *JournalService) CompleteRun(ctx context.Context, tenantID, runID string
 
 	run := s.hydrateRun(ctx, updated)
 	s.publishRun(ctx, run)
+	s.publishRunLifecycleEvent(ctx, events.SubjectRunCompleted, run)
 
 	slog.InfoContext(ctx, "run completed",
 		slog.String("run_id", run.ID),
@@ -529,6 +788,106 @@ func (s *JournalService) SubscribeRun(ctx context.Context, tenantID, runID strin
 	}
 
 	return ch, unsubscribe, nil
+}
+
+type runLifecycleEvent struct {
+	events.Envelope
+	RunID      string `json:"run_id"`
+	Status     string `json:"status"`
+	ClientName string `json:"client_name,omitempty"`
+	DryRun     bool   `json:"dry_run,omitempty"`
+}
+
+func (s *JournalService) eventBus() events.Bus {
+	s.busMu.RLock()
+	defer s.busMu.RUnlock()
+
+	return s.bus
+}
+
+func (s *JournalService) recordActionMetric(classification, status, adapterName string) {
+	if s.metrics == nil {
+		return
+	}
+
+	s.metrics.RecordAction(classification, status, adapterName)
+}
+
+func (s *JournalService) recordInterceptDurationMetric(adapterName, classification string, d time.Duration) {
+	if s.metrics == nil {
+		return
+	}
+
+	s.metrics.RecordInterceptDuration(adapterName, classification, d)
+}
+
+func (s *JournalService) recordRollbackMetric(status, adapterName string) {
+	if s.metrics == nil {
+		return
+	}
+
+	s.metrics.RecordRollback(status, adapterName)
+}
+
+func (s *JournalService) publishActionRecordedEvent(ctx context.Context, tenantID string, action Action) {
+	payloadBytes := int64(len(action.ArgumentsJSON) + len(action.BeforeStateJSON) + len(action.AfterStateJSON) + len(action.InversePlanJSON))
+
+	publishBestEffort(ctx, s.eventBus(), tenantID, events.SubjectActionRecorded, func(env events.Envelope) any {
+		return events.ActionRecordedEvent{
+			Envelope:       env,
+			RunID:          action.RunID,
+			ActionID:       action.ID,
+			SeqNum:         int64(action.SeqNum),
+			ToolName:       action.ToolName,
+			Adapter:        action.AdapterName,
+			Classification: action.Classification,
+			Status:         action.Status,
+			PayloadBytes:   payloadBytes,
+		}
+	})
+}
+
+func (s *JournalService) publishRunLifecycleEvent(ctx context.Context, subject string, run Run) {
+	publishBestEffort(ctx, s.eventBus(), run.TenantID, subject, func(env events.Envelope) any {
+		return runLifecycleEvent{
+			Envelope:   env,
+			RunID:      run.ID,
+			Status:     run.Status,
+			ClientName: run.ClientName,
+			DryRun:     run.DryRun,
+		}
+	})
+}
+
+func (s *JournalService) publishRollbackEvent(
+	ctx context.Context,
+	tenantID string,
+	subject string,
+	runID string,
+	status string,
+	rolledBackCount int,
+	failedCount int,
+	skippedCount int,
+	targetSeq *int32,
+	errMsg string,
+) {
+	var targetSeq64 *int64
+	if targetSeq != nil {
+		targetSeq64 = new(int64(*targetSeq))
+	}
+
+	publishBestEffort(ctx, s.eventBus(), tenantID, subject, func(env events.Envelope) any {
+		return events.RollbackEvent{
+			Envelope:        env,
+			RunID:           runID,
+			Status:          status,
+			RolledBackCount: rolledBackCount,
+			FailedCount:     failedCount,
+			SkippedCount:    skippedCount,
+			TargetSeq:       targetSeq64,
+			ErrorMessage:    errMsg,
+		}
+	})
 }
 
 func (s *JournalService) publishAction(ctx context.Context, action Action) {

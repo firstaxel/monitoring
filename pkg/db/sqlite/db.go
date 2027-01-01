@@ -70,6 +70,7 @@ RETURNING owner_id
 
 // dbtx abstracts *sql.DB and *sql.Tx for query execution.
 type dbtx interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }

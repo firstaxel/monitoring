@@ -1,0 +1,318 @@
+syntax = "proto3";
+
+package auth.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// User represents an authenticated user account in auth_db.
+message User {
+  string id = 1;
+  string email = 2;
+  string name = 3;
+  google.protobuf.Timestamp email_verified_at = 4;
+  google.protobuf.Timestamp created_at = 5;
+}
+
+// Organization represents a workspace whose id maps 1:1 to tenant_id across databases.
+message Organization {
+  string id = 1;
+  string name = 2;
+  string slug = 3;
+  google.protobuf.Timestamp created_at = 4;
+}
+
+// Membership represents a user's role within an organization.
+message Membership {
+  string org_id = 1;
+  string user_id = 2;
+  string role = 3;
+  google.protobuf.Timestamp created_at = 4;
+  optional string email = 5;
+  optional string name = 6;
+}
+
+// OrganizationMembership pairs an organization with the caller's role in it.
+message OrganizationMembership {
+  Organization organization = 1;
+  string role = 2;
+  google.protobuf.Timestamp joined_at = 3;
+}
+
+// Invitation represents a pending or accepted organization member invitation.
+message Invitation {
+  string id = 1;
+  string org_id = 2;
+  string email = 3;
+  string role = 4;
+  google.protobuf.Timestamp expires_at = 5;
+  google.protobuf.Timestamp accepted_at = 6;
+  google.protobuf.Timestamp created_at = 7;
+}
+
+// APIKey represents non-secret metadata for a scoped organization API key.
+message APIKey {
+  string id = 1;
+  string org_id = 2;
+  string created_by = 3;
+  string name = 4;
+  string key_prefix = 5;
+  repeated string scopes = 6;
+  google.protobuf.Timestamp last_used_at = 7;
+  google.protobuf.Timestamp expires_at = 8;
+  google.protobuf.Timestamp revoked_at = 9;
+  google.protobuf.Timestamp created_at = 10;
+}
+
+// AuthTokens contains an access JWT and rotating refresh token pair.
+message AuthTokens {
+  string access_token = 1;
+  string refresh_token = 2;
+  google.protobuf.Timestamp access_expires_at = 3;
+  google.protobuf.Timestamp refresh_expires_at = 4;
+}
+
+message RegisterRequest {
+  string email = 1;
+  string password = 2;
+  string name = 3;
+  optional string org_name = 4;
+}
+
+message RegisterResponse {
+  User user = 1;
+  Organization organization = 2;
+  AuthTokens tokens = 3;
+}
+
+message LoginRequest {
+  string email = 1;
+  string password = 2;
+}
+
+message LoginResponse {
+  User user = 1;
+  AuthTokens tokens = 2;
+  repeated OrganizationMembership organizations = 3;
+}
+
+message RefreshTokenRequest {
+  string refresh_token = 1;
+}
+
+message RefreshTokenResponse {
+  AuthTokens tokens = 1;
+}
+
+message LogoutRequest {
+  optional string refresh_token = 1;
+}
+
+message LogoutResponse {}
+
+message OAuthCallbackRequest {
+  string provider = 1;
+  string code = 2;
+  string state = 3;
+  string redirect_uri = 4;
+}
+
+message OAuthCallbackResponse {
+  User user = 1;
+  AuthTokens tokens = 2;
+  repeated OrganizationMembership organizations = 3;
+  bool created_user = 4;
+}
+
+message VerifyEmailRequest {
+  string token = 1;
+}
+
+message VerifyEmailResponse {
+  User user = 1;
+}
+
+message CreateOrgRequest {
+  string name = 1;
+  optional string slug = 2;
+}
+
+message CreateOrgResponse {
+  Organization organization = 1;
+  Membership membership = 2;
+}
+
+message ListOrgsRequest {}
+
+message ListOrgsResponse {
+  repeated OrganizationMembership organizations = 1;
+}
+
+message InviteMemberRequest {
+  optional string org_id = 1;
+  string email = 2;
+  string role = 3;
+}
+
+message InviteMemberResponse {
+  Invitation invitation = 1;
+}
+
+message AcceptInvitationRequest {
+  string token = 1;
+}
+
+message AcceptInvitationResponse {
+  Organization organization = 1;
+  Membership membership = 2;
+}
+
+message UpdateMemberRoleRequest {
+  optional string org_id = 1;
+  string user_id = 2;
+  string role = 3;
+}
+
+message UpdateMemberRoleResponse {
+  Membership membership = 1;
+}
+
+message RemoveMemberRequest {
+  optional string org_id = 1;
+  string user_id = 2;
+}
+
+message RemoveMemberResponse {}
+
+message CreateAPIKeyRequest {
+  optional string org_id = 1;
+  string name = 2;
+  repeated string scopes = 3;
+  google.protobuf.Timestamp expires_at = 4;
+}
+
+message CreateAPIKeyResponse {
+  APIKey api_key = 1;
+  string plaintext_key = 2;
+}
+
+message ListAPIKeysRequest {
+  optional string org_id = 1;
+}
+
+message ListAPIKeysResponse {
+  repeated APIKey api_keys = 1;
+}
+
+message RevokeAPIKeyRequest {
+  optional string org_id = 1;
+  string api_key_id = 2;
+}
+
+message RevokeAPIKeyResponse {
+  APIKey api_key = 1;
+}
+
+// AuthenticateBearerRequest validates a bearer JWT or API key on behalf of an
+// internal caller such as cmd/gateway.
+message AuthenticateBearerRequest {
+  string token = 1;
+  optional string requested_org_id = 2;
+}
+
+// AuthenticateBearerResponse returns the verified caller principal.
+message AuthenticateBearerResponse {
+  string user_id = 1;
+  string org_id = 2;
+  string session_id = 3;
+  string role = 4;
+  repeated string scopes = 5;
+  string auth_method = 6;
+  map<string, string> claims = 7;
+}
+
+// CountOrgMembersRequest requests the active member count for an organization.
+message CountOrgMembersRequest {
+  string org_id = 1;
+}
+
+// CountOrgMembersResponse returns the active member count for an organization.
+message CountOrgMembersResponse {
+  int64 count = 1;
+}
+
+// StartDeviceAuthRequest initiates an OAuth-style device authorization flow for
+// the developer CLI.
+message StartDeviceAuthRequest {
+  optional string client_name = 1;
+}
+
+// StartDeviceAuthResponse returns the secret device_code for CLI polling and
+// the human-readable user_code and verification URL for browser approval.
+message StartDeviceAuthResponse {
+  string device_code = 1;
+  string user_code = 2;
+  string verification_uri = 3;
+  string verification_uri_complete = 4;
+  int32 expires_in_seconds = 5;
+  int32 interval_seconds = 6;
+}
+
+// ApproveDeviceAuthRequest approves or denies a pending CLI device login from
+// an authenticated interactive user session.
+message ApproveDeviceAuthRequest {
+  optional string org_id = 1;
+  string user_code = 2;
+  bool approve = 3;
+  optional string key_name = 4;
+  repeated string scopes = 5;
+}
+
+// ApproveDeviceAuthResponse reports the outcome of approving or denying a CLI
+// device login without exposing the minted plaintext API key to the browser.
+message ApproveDeviceAuthResponse {
+  string status = 1;
+  optional string api_key_id = 2;
+  optional string key_prefix = 3;
+}
+
+// PollDeviceAuthRequest polls for the approval status of a CLI device login.
+message PollDeviceAuthRequest {
+  string device_code = 1;
+}
+
+// PollDeviceAuthResponse returns the current status and, exactly once upon
+// approval, the newly minted plaintext API key.
+message PollDeviceAuthResponse {
+  string status = 1;
+  optional string api_key = 2;
+  optional string org_id = 3;
+  optional string key_prefix = 4;
+}
+
+// AuthService provides self-contained authentication, multi-org RBAC, OAuth
+// callback exchange, email verification, and scoped API key management.
+service AuthService {
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+  rpc Login(LoginRequest) returns (LoginResponse);
+  rpc RefreshToken(RefreshTokenRequest) returns (RefreshTokenResponse);
+  rpc Logout(LogoutRequest) returns (LogoutResponse);
+  rpc OAuthCallback(OAuthCallbackRequest) returns (OAuthCallbackResponse);
+  rpc VerifyEmail(VerifyEmailRequest) returns (VerifyEmailResponse);
+  rpc CreateOrg(CreateOrgRequest) returns (CreateOrgResponse);
+  rpc ListOrgs(ListOrgsRequest) returns (ListOrgsResponse);
+  rpc InviteMember(InviteMemberRequest) returns (InviteMemberResponse);
+  rpc AcceptInvitation(AcceptInvitationRequest) returns (AcceptInvitationResponse);
+  rpc UpdateMemberRole(UpdateMemberRoleRequest) returns (UpdateMemberRoleResponse);
+  rpc RemoveMember(RemoveMemberRequest) returns (RemoveMemberResponse);
+  rpc CreateAPIKey(CreateAPIKeyRequest) returns (CreateAPIKeyResponse);
+  rpc ListAPIKeys(ListAPIKeysRequest) returns (ListAPIKeysResponse);
+  rpc RevokeAPIKey(RevokeAPIKeyRequest) returns (RevokeAPIKeyResponse);
+  rpc StartDeviceAuth(StartDeviceAuthRequest) returns (StartDeviceAuthResponse);
+  rpc ApproveDeviceAuth(ApproveDeviceAuthRequest) returns (ApproveDeviceAuthResponse);
+  rpc PollDeviceAuth(PollDeviceAuthRequest) returns (PollDeviceAuthResponse);
+
+  // Internal-only RPCs protected by InternalAuthInterceptor and excluded from
+  // gateway DefaultRPCPolicies.
+  rpc AuthenticateBearer(AuthenticateBearerRequest) returns (AuthenticateBearerResponse);
+  rpc CountOrgMembers(CountOrgMembersRequest) returns (CountOrgMembersResponse);
+}

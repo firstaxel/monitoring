@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/firstaxel/monitoring/pkg/apperr"
+	"github.com/firstaxel/monitoring/pkg/middleware"
 )
 
 // toConnectError maps application and sentinel errors to Connect-Go RPC errors.
@@ -65,17 +66,6 @@ func toConnectError(ctx context.Context, err error) error {
 }
 
 func connectCodeFromAppErr(appErr *apperr.Error) connect.Code {
-	switch {
-	case errors.Is(appErr, apperr.ErrNotFound):
-		return connect.CodeNotFound
-	case errors.Is(appErr, apperr.ErrValidation):
-		return connect.CodeInvalidArgument
-	case errors.Is(appErr, apperr.ErrConflict):
-		return connect.CodeAborted
-	case errors.Is(appErr, apperr.ErrUnauthorized):
-		return connect.CodeUnauthenticated
-	}
-
 	switch appErr.Status {
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:
 		return connect.CodeInvalidArgument
@@ -95,19 +85,46 @@ func connectCodeFromAppErr(appErr *apperr.Error) connect.Code {
 		return connect.CodeUnavailable
 	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
 		return connect.CodeDeadlineExceeded
+	}
+
+	switch {
+	case errors.Is(appErr, apperr.ErrNotFound):
+		return connect.CodeNotFound
+	case errors.Is(appErr, apperr.ErrValidation):
+		return connect.CodeInvalidArgument
+	case errors.Is(appErr, apperr.ErrConflict):
+		return connect.CodeAborted
+	case errors.Is(appErr, apperr.ErrUnauthorized):
+		return connect.CodeUnauthenticated
 	default:
 		return connect.CodeInternal
 	}
 }
 
-func resolveTenantID(reqTenant *string, defaultTenantID string) string {
+func resolveTenantID(ctx context.Context, reqTenant *string, defaultTenantID string) (string, error) {
+	requested := ""
 	if reqTenant != nil {
-		if trimmed := strings.TrimSpace(*reqTenant); trimmed != "" {
-			return trimmed
-		}
+		requested = strings.TrimSpace(*reqTenant)
 	}
 
-	return strings.TrimSpace(defaultTenantID)
+	if principal, ok := middleware.PrincipalFromContext(ctx); ok && principal.AuthMethod != middleware.AuthMethodDisabled {
+		orgID := strings.TrimSpace(principal.OrgID)
+		if orgID == "" {
+			return "", connect.NewError(connect.CodePermissionDenied, errors.New("authenticated principal is not scoped to an organization"))
+		}
+
+		if requested != "" && !strings.EqualFold(requested, orgID) {
+			return "", connect.NewError(connect.CodePermissionDenied, errors.New("requested tenant does not match authenticated organization"))
+		}
+
+		return orgID, nil
+	}
+
+	if requested != "" {
+		return requested, nil
+	}
+
+	return strings.TrimSpace(defaultTenantID), nil
 }
 
 func optionalTimestamp(t time.Time) *timestamppb.Timestamp {

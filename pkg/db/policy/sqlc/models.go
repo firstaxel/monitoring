@@ -9,6 +9,14 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type ConnectorSecret struct {
+	OrgID      pgtype.UUID        `json:"orgId"`
+	Name       string             `json:"name"`
+	Ciphertext []byte             `json:"ciphertext"`
+	CreatedAt  pgtype.Timestamptz `json:"createdAt"`
+	UpdatedAt  pgtype.Timestamptz `json:"updatedAt"`
+}
+
 type Policy struct {
 	TenantID   pgtype.UUID        `json:"tenantId"`
 	ConfigJson []byte             `json:"configJson"`

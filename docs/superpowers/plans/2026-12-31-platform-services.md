@@ -51,9 +51,10 @@
 - Create: `pkg/db/notification/` (`migrations/`, `queries/`, `sqlc.yaml`, `db.go`, `sqlc/*`), `proto/notification/v1/notification.proto`, `gen/notification/v1/*`, `pkg/email/email.go`, `pkg/email/smtp.go`, `pkg/email/resend.go`, `pkg/email/templates.go`, `pkg/notify/notify.go`, `pkg/notify/webhook.go`, `pkg/notify/chat.go`, `pkg/service/notification.go`, `pkg/handler/notification.go`, `pkg/handler/slack_oauth.go`.
 - Create: `pkg/db/approval/` (`migrations/`, `queries/`, `sqlc.yaml`, `db.go`, `sqlc/*`), `proto/approval/v1/approval.proto`, `gen/approval/v1/*`, `pkg/service/approval.go`, `pkg/handler/approval.go`, `pkg/handler/slack_interactions.go`.
 - Create: `pkg/db/billing/` (`migrations/`, `queries/`, `sqlc.yaml`, `db.go`, `sqlc/*`), `proto/billing/v1/billing.proto`, `gen/billing/v1/*`, `pkg/billing/enforcer.go`, `pkg/billing/stripe.go`, `pkg/service/billing.go`, `pkg/handler/billing.go`.
-- Create: `cmd/worker/main.go`, `pkg/workerjobs/consumers.go`, `pkg/workerjobs/cron.go`.
-- Create: `pkg/telemetry/telemetry.go`.
-- Modify: `cmd/monitoring/main.go`, `pkg/bootstrap/bootstrap.go`, `Makefile`, `compose.yaml`, `.env.example`.
+- Create: `pkg/db/journal/migrations/20261231000002_add_snapshots_pruned_at.sql`, `20261231000003_create_rollback_leases.sql`; Modify: `pkg/db/journal/queries/actions.sql`, Create `leases.sql` — retention pruning & multi-replica rollback leases.
+- Create: `cmd/worker/main.go`, `pkg/workerjobs/consumers.go`, `pkg/workerjobs/cron.go` — NATS JetStream consumers & scheduled jobs.
+- Create: `pkg/telemetry/telemetry.go` — OTel tracing & Prometheus `/metrics`.
+- Create: `pkg/middleware/internal_auth.go`, `pkg/gateway/*`, `cmd/gateway/main.go`, `cmd/auth/main.go`, `cmd/policy/main.go`, `cmd/journal/main.go`, `cmd/notification/main.go`, `cmd/billing/main.go`; Modify: `pkg/bootstrap/bootstrap.go`, `proto/auth/v1/auth.proto`, `proto/billing/v1/billing.proto`, `proto/policy/v1/policy.proto`, `pkg/db/auth/*`, `pkg/service/auth.go`, `pkg/handler/auth.go`, `cmd/agent-undo/main.go`, `Dockerfile`, `Makefile`, `compose.yaml`, `.env.example`, `README.md`; Create: `scripts/install-cli.sh`, `scripts/install-server.sh` — strict 1-binary-per-DB split, frontend-secure Go API gateway, CLI device-code login, and `curl | sh` installers.
 
 ### Wave 3 — Scale Storage & Compliance Exports (Stage 4 — Executed After Stage 3 Connectors)
 - Create: `pkg/storage/storage.go`, `pkg/storage/s3.go`; Modify: `proto/journal/v1/journal.proto`, `pkg/service/intercept.go`, `pkg/service/journal.go`, `pkg/service/rollback.go`, `pkg/handler/journal.go`, `pkg/workerjobs/cron.go`.
@@ -496,39 +497,147 @@
 
 ---
 
-### Task 14: Wire All Wave 2 Services in `cmd/monitoring`, `Makefile`, `compose.yaml`, & `.env.example`
+### Task 12: Split 1-Binary-Per-DB Services & Zero-Trust Internal Auth
 
 **Files:**
-- Modify: `pkg/bootstrap/bootstrap.go`, `cmd/monitoring/main.go`, `Makefile`, `compose.yaml`, `.env.example`
+- Create: `pkg/middleware/internal_auth.go`
+- Modify: `proto/auth/v1/auth.proto` (add `AuthenticateBearer`, `CountOrgMembers` internal RPCs), `proto/policy/v1/policy.proto` (add `ResolveConnectorSecret` internal RPC), `proto/billing/v1/billing.proto` (add `CheckStartRun` / `CheckAddMember` / `GetRetentionDays` internal quota RPCs); Regenerate: `gen/auth/v1/*`, `gen/policy/v1/*`, `gen/billing/v1/*`
+- Modify: `pkg/handler/auth.go`, `pkg/handler/billing.go`, `pkg/handler/policy.go`, `pkg/service/journal.go`, `pkg/service/policy.go`, `pkg/service/auth.go` (wire `events.Bus` publishing + Redis invalidation hooks + internal Connect-Go clients for cross-service `PolicyService` and optional `BillingService` calls)
+- Create: `cmd/auth/main.go`, `cmd/policy/main.go`, `cmd/journal/main.go`, `cmd/notification/main.go`, `cmd/billing/main.go`
+- Modify: `pkg/bootstrap/bootstrap.go`, `Dockerfile`, `Makefile`
 
 **Interfaces:**
-- Consumes: Tasks 4–13 (`AuthService`, `KeystoreService`, `IngestHandler`, `NotificationService`, `ApprovalService`, `BillingService`, `events.Bus`, `ratelimit.Limiter`, `telemetry.Provider`, `cmd/worker`)
+- Consumes: Tasks 4–11 (`AuthService`, `PolicyService`, `JournalService`, `IngestHandler`, `NotificationService`, `BillingService`, `events.Bus`, `ratelimit.Cache`, `telemetry.Provider`)
 - Produces:
-  - Complete `bin/monitoring`, `bin/agent-undo`, and `bin/worker` builds via `make build`
-  - Clean `BILLING_ENABLED=false` (OSS) vs `BILLING_ENABLED=true` (SaaS) startup paths
+  - `middleware.SignInternalPrincipal(secret, serviceName, procedure string, p Principal, now time.Time) (http.Header, error)` & `middleware.InternalAuthInterceptor(secret string, mode AuthMode, defaultTenantID string, opts ...)` (fail-closed HMAC-SHA256 + ±30s timestamp replay check + per-procedure caller allowlists)
+  - 5 dedicated domain service binaries (`bin/auth`, `bin/policy`, `bin/journal`, `bin/notification`, `bin/billing`), each connecting ONLY to its own PostgreSQL DB (`auth_db`, `policy_db`, `journal_db`, `notification_db`, `billing_db`), running `AUTO_MIGRATE` for its own DB, exposing `/livez`, `/readyz`, `/metrics`, and rejecting unsigned direct requests
+  - Remote Connect-Go adapters in `cmd/journal` calling `cmd/policy` (`GetPolicy`, `ResolveConnectorSecret`) and optional `cmd/billing` (`CheckStartRun`) over signed internal RPCs
+  - Multi-stage `Dockerfile` building all service binaries cleanly (`gateway`, `auth`, `policy`, `journal`, `notification`, `billing`, `worker`) and `Makefile` targets (`build-gateway`, `build-auth`, `build-policy`, `build-journal`, `build-notification`, `build-billing`, `build-worker`, `migrate-auth`, `migrate-notification`, `migrate-billing`)
 
-- [ ] **Step 1: Expand `pkg/bootstrap/bootstrap.go` config & DB/event/cache/keystore helpers**
+- [x] **Step 1: Implement `pkg/middleware/internal_auth.go` and additive internal RPCs in `proto/auth/v1`, `proto/policy/v1`, & `proto/billing/v1`**
 
-  Add all Wave 2 `Config` fields (`AUTH_DATABASE_URL`, `KEYSTORE_DATABASE_URL`, `NOTIFICATION_DATABASE_URL`, `BILLING_DATABASE_URL`, `APPROVAL_DATABASE_URL`, `AUTH_MODE`, `ALLOW_SIGNUP`, `BOOTSTRAP_ADMIN_*`, `ALLOW_SERVER_LOCAL_ADAPTERS`, `JWT_SIGNING_KEY`, `KEYSTORE_MASTER_KEY`, GitHub/Google/Slack OAuth vars, `SLACK_BOT_TOKEN`/`SIGNING_SECRET`/`APPROVAL_CHANNEL`, `APPROVAL_TIMEOUT`, `NATS_URL`, `REDIS_URL`, `EMAIL_PROVIDER`, SMTP/Resend vars, `ALLOW_PRIVATE_WEBHOOKS`, `DEFAULT_RETENTION_DAYS`, `BILLING_ENABLED`, `STRIPE_*`, `OTEL_EXPORTER_OTLP_ENDPOINT`) with clean fallbacks and startup validation.
+  Implement HMAC-SHA256 signed internal principal headers (`X-Internal-Principal`, `X-Internal-Timestamp`, `X-Internal-Signature`, `X-Internal-Service`) with ±30s skew guard, `hmac.Equal`, and least-privilege per-procedure caller allowlists. Run `make generate`.
 
-- [ ] **Step 2: Mount all Connect-Go handlers, webhooks, OAuth routes, interceptors, and `/metrics` in `cmd/monitoring/main.go`**
+- [x] **Step 2: Consolidate Wave 2 config in `pkg/bootstrap/bootstrap.go` and add event publishing hooks**
 
-  Mount `AuthService`, `KeystoreService`, `IngestService`, `NotificationService`, `ApprovalService`, `POST /webhooks/slack/interactions`, `GET /oauth/slack/install`, `GET /oauth/slack/callback`, and (when `BILLING_ENABLED=true`) `BillingService` + `POST /webhooks/stripe` alongside `PolicyService` and `RunService`. Attach OTel, Auth, and RateLimit interceptors. Connect `events.Bus` (NATS or `MemoryBus`) and update `/readyz` to ping all active DBs.
+  Expand `bootstrap.Config` with all Wave 2 env vars, add optional `With*EventBus` publishing hooks to `JournalService`, `PolicyService`, and `AuthService`, and consolidate `cmd/worker/main.go` to reuse `bootstrap.Config`.
 
-- [ ] **Step 3: Update `Makefile`, `compose.yaml`, and `.env.example`**
+- [x] **Step 3: Create the 5 focused 1-binary-per-DB entrypoints (`cmd/auth`, `cmd/policy`, `cmd/journal`, `cmd/notification`, `cmd/billing`), update `Dockerfile` & `Makefile`**
 
-  Add `build-worker` (`bin/worker`) to `make build`, add `migrate-auth`/`migrate-keystore`/`migrate-notification`/`migrate-approval`/`migrate-billing` targets, add `worker` service under `compose.yaml` `platform` profile, and sync `.env.example`.
+  Each binary owns exactly one DB pool, runs `AUTO_MIGRATE` for that DB only, mounts its Connect-Go handler with `telemetry` + `InternalAuthInterceptor`, publishes its domain events to `events.Bus`, and serves `/livez`, `/readyz`, and `/metrics` with graceful shutdown.
+
+- [x] **Step 4: Verify**
+
+  Run: `make generate && go mod tidy && make format && make lint && make build`
+  Expected: Exit 0; `0 issues.`; all binaries compile cleanly.
+
+---
+
+### Task 13: Frontend-Secure Lightweight Go API Gateway (`cmd/gateway`, `pkg/gateway`)
+
+**Files:**
+- Create: `pkg/gateway/gateway.go`, `pkg/gateway/auth.go`, `pkg/gateway/cookies.go`, `pkg/gateway/security.go`, `pkg/gateway/proxy.go`
+- Create: `cmd/gateway/main.go`
+
+**Interfaces:**
+- Consumes: `pkg/middleware` (`DefaultRPCPolicies`, `SignInternalPrincipal`, `Principal`), `pkg/ratelimit` (`Limiter`, `Cache`, `SubscribeInvalidations`), `pkg/events` (`Bus`), `pkg/telemetry`, `gen/auth/v1/authv1connect`
+- Produces:
+  - `bin/gateway` — single public HTTP/Connect-Go entrypoint routing `/auth.v1.*` -> `AUTH_SERVICE_URL`, `/policy.v1.*` -> `POLICY_SERVICE_URL`, `/journal.v1.*` & `/ingest.v1.*` -> `JOURNAL_SERVICE_URL`, `/notification.v1.*` -> `NOTIFICATION_SERVICE_URL`, `/billing.v1.*` & `POST /webhooks/stripe` -> `BILLING_SERVICE_URL` (404 when billing disabled)
+  - Browser/Frontend security layer: strict `CORS_ALLOWED_ORIGINS` allowlist, security headers, stripping of all inbound `X-Internal-*` headers, `TRUSTED_PROXIES`-aware client IP extraction, per-IP brute-force + auth-miss + per-principal sliding-window rate limits, request body size caps on non-streaming routes, streaming-safe reverse proxy (`FlushInterval: -1`, cleared `WriteTimeout` for `WatchRun`), and internal-only `/metrics` listener (`GATEWAY_METRICS_ADDR`)
+  - Dual refresh-token transport: HttpOnly `au_refresh` cookie + strict `Origin` CSRF validation for browsers alongside JSON refresh tokens for CLI/native clients.
+
+- [x] **Step 1: Implement gateway security headers, strict CORS, trusted-proxy IP extraction, and brute-force + org rate limiting (`pkg/gateway/security.go`)**
+- [x] **Step 2: Implement Redis-cached remote authentication, RBAC enforcement, and HMAC principal signing (`pkg/gateway/auth.go`)**
+- [x] **Step 3: Implement HttpOnly refresh-cookie bridge (`pkg/gateway/cookies.go`), streaming-safe reverse proxy (`pkg/gateway/proxy.go`), and `cmd/gateway/main.go`**
+- [x] **Step 4: Verify**
+
+  Run: `make format && make lint && make build`
+  Expected: Exit 0; `0 issues.`; `bin/gateway` compiles cleanly alongside all other binaries.
+
+---
+
+### Task 14: Developer CLI Login (`agent-undo login`), Split `compose.yaml`, & `curl | sh` Installers
+
+**Files:**
+- Create: `pkg/db/auth/migrations/20261231000002_create_device_auth_codes.sql`; Modify: `pkg/db/auth/queries/auth.sql`; Regenerate: `pkg/db/auth/sqlc/*`
+- Modify: `proto/auth/v1/auth.proto`; Regenerate: `gen/auth/v1/*`
+- Modify: `pkg/service/auth.go`, `pkg/handler/auth.go`, `pkg/middleware/auth.go` (add `StartDeviceAuth`, `ApproveDeviceAuth`, `PollDeviceAuth` + RBAC policies)
+- Create: `pkg/cliconfig/config.go` (`~/.config/agent-undo/config.json` `0600` persistence)
+- Modify: `cmd/agent-undo/main.go` (add `login`, `logout`, `whoami` subcommands, `--local` flag, config-file fallback priority)
+- Create: `scripts/install-cli.sh`, `scripts/install-server.sh`
+- Modify: `compose.yaml`, `.env.example`, `README.md`
+
+**Interfaces:**
+- Consumes: `gen/auth/v1/authv1connect`, `pkg/service/auth.go`, `cmd/gateway`, `.goreleaser.yaml`
+- Produces:
+  - `AuthService` device-code RPCs: `StartDeviceAuth` (public, returns `device_code`, `user_code`, `verification_uri`, `expires_in`, `interval`), `ApproveDeviceAuth` (authenticated org member with `DEVELOPER`+ role, mints machine-scoped `au_live_...` API key bound to device code), `PollDeviceAuth` (public, returns `PENDING` / `APPROVED` + one-time plaintext `au_live_...` key + `org_id` / `DENIED` / `EXPIRED`, clearing/consuming the code once retrieved!)
+  - `agent-undo login [--server <url>] [--api-key <key>] [--name <label>]`, `agent-undo logout`, `agent-undo whoami`, and `--local` override across `proxy`/`runs`/`inspect`/`rollback`
+  - `scripts/install-cli.sh` (`curl -fsSL <url>/install-cli.sh | sh` with OS/arch detection + SHA-256 verification against `checksums.txt`)
+  - `scripts/install-server.sh` (`curl -fsSL <url>/install-server.sh | sh` detecting `docker`/`kiri`, generating random secrets into `.env`, staging `compose.yaml` + `scripts/init-dbs.sql`, supporting `--dir`, `--port`, `--with-observability`, `--with-billing`, `--non-interactive`, `--dry-run`, waiting for `gateway /readyz`)
+  - Split `compose.yaml` running `gateway` (public `:8080`), `auth`, `policy`, `journal`, `notification`, `worker`, `postgres` (`127.0.0.1:5433:5432`), plus optional profiles `billing` (`billing` service), `platform` (`nats`, `redis`, `mailpit`), and `observability` (`jaeger`, `prometheus`, `grafana`) — keeping `make db` Postgres-only!
+
+- [ ] **Step 1: Add device-code CLI login to `auth_db`, `proto/auth/v1`, `AuthService`, `AuthHandler`, and `DefaultRPCPolicies`**
+
+  Store `device_auth_codes` with SHA-256 `device_code_hash` (never plaintext `device_code` in DB), normalized `user_code` (e.g. `XXXX-XXXX`), `status` (`PENDING`, `APPROVED`, `CONSUMED`, `DENIED`, `EXPIRED`), `expires_at` (10m TTL), and AES-256-GCM encrypted one-time handoff key (`secretbox`) cleared immediately when `PollDeviceAuth` consumes it (preventing replay!). Update `cmd/worker` daily session cleaner (or add cleanup query) for expired device codes. Run `make generate`.
+
+- [ ] **Step 2: Implement `pkg/cliconfig/config.go` and `agent-undo login` / `logout` / `whoami` / `--local`**
+
+  Save credentials atomically with `0o600` file perms (`0o700` dir) in `~/.config/agent-undo/config.json`. Support interactive device-code login (printing verification URL + user code and polling cleanly until approved/expired) AND `--api-key au_live_...` direct login. Enforce resolution order: `--local` → flags → env vars → config file → direct Postgres env → SQLite default. Preserve `os.Stderr`-only logging from line 1 of `cmd/agent-undo/main.go`.
+
+- [ ] **Step 3: Write `scripts/install-cli.sh` and `scripts/install-server.sh`, update split `compose.yaml`, `.env.example`, and `README.md`**
+
+  Make both installer scripts POSIX `#!/bin/sh` (`set -eu`), lint-clean (no bashisms), safe on macOS + Linux, with `--version`, `--dry-run`, and SHA-256 verification on CLI downloads. Update `compose.yaml` for the strict 1-binary-per-DB services behind `gateway` (zero host ports on internal services; `make db` stays Postgres-only on `127.0.0.1:5433:5432`), sync every env var to `.env.example`, and document CLI install, `agent-undo login`, and self-host deployment in `README.md`.
 
 - [ ] **Step 4: Verify**
 
-  Run: `make format && make lint && make build`
-  Expected: Exit 0; `0 issues.`; `bin/monitoring`, `bin/agent-undo`, and `bin/worker` compile cleanly.
+  Run: `make generate && make format && make lint && make build` and `sh -n scripts/install-cli.sh && sh -n scripts/install-server.sh`
+  Expected: Exit 0; `0 issues.`; all binaries compile cleanly and both shell scripts pass syntax validation.
 
 ---
 
 ## Wave 3: Scale Storage & Enterprise Compliance (Stage 4 — After Stage 3 Connectors)
 
-### Task 15: S3 / Cloudflare R2 Large Snapshot & Inverse-Plan Offload (`pkg/storage`)
+### Wave 3 Polish & Cleanup Backlog (Deferred from Wave 2)
+
+- **Auth/Crypto:** stricter PHC Argon2id parsing, `verifyJWT` `.Strict()` base64 / `Iat <= 0`, `users.email` lowercase `CHECK`, unverified OAuth verification token, `authenticateAPIKey` defer `cancel()`, optional `secretbox` GCM AAD helpers, `cloneRPCPolicy` role-case normalization, `ListConnectorSecretNames` empty slice vs `nil`.
+- **Events/Notify/Billing/CLI:** `MemoryBus` struct map key & cloning `msg` across retries, `middleware/ratelimit.go` short-circuiting canceled contexts before `failOpen`, rune-boundary error truncation, `enforcer.go` float64 clamp before `int(...)` & selective `markWarned` pruning, `notification_deliveries` composite tenant FKs, `consumers.go` keeping `outMsg.ID = env.EventID`, `PollDeviceAuth` honoring `Retry-After`, preserving `listErr` in `verifyRemoteAPIKey`, aligning `whoami` `includePolicyDB`, strict reverse `seq_num` check on remote step reports.
+- **Infra/Observability:** Prometheus scrape config targeting internal `:9091` endpoints, container healthchecks on `mailpit`/`jaeger`/`prometheus`/`grafana`, keeping `keystore_db` / `approval_db` in `scripts/init-dbs.sql` aligned with Wave 3 services.
+
+### Task 15: Human-in-the-Loop Approvals (`proto/approval/v1`, `pkg/db/approval`) & Keystore (`pkg/db/keystore`)
+
+**Files:**
+- Create: `pkg/db/approval/` (`migrations/`, `queries/`, `sqlc.yaml`, `db.go`, `sqlc/*`), `pkg/db/keystore/` (`migrations/`, `queries/`, `sqlc.yaml`, `db.go`, `sqlc/*`)
+- Create: `proto/approval/v1/approval.proto`, `proto/keystore/v1/keystore.proto`; Generate: `gen/approval/v1/*`, `gen/keystore/v1/*`
+- Create: `pkg/service/approval.go`, `pkg/handler/approval.go`, `cmd/approval/main.go`, `cmd/keystore/main.go`
+- Modify: `pkg/policy/policy.go`, `pkg/service/intercept.go`, `pkg/mcp/remote.go`, `pkg/workerjobs/consumers.go`, `cmd/gateway/main.go`
+
+**Interfaces:**
+- Consumes: `pkg/events`, `pkg/notify`, `pkg/billing` (`allow_approvals` plan flag)
+- Produces:
+  - `policy.RequireApproval` classification (`REQUIRE_APPROVAL`)
+  - `approval.v1.ApprovalService` (`RequestAndWatchApproval` server-streaming, `ListPendingApprovals`, `DecideApproval`)
+  - Action status `APPROVAL_PENDING`
+
+- [ ] **Step 1: Add `REQUIRE_APPROVAL` classification to `pkg/policy/policy.go`**
+
+  Add `RequireApproval Classification = "REQUIRE_APPROVAL"` and allow rules to classify tool calls as `REQUIRE_APPROVAL`.
+
+- [ ] **Step 2: Create `approval_db` schema, queries, proto, and regenerate**
+
+  Create `approval_requests` (`id`, `org_id`, `run_id`, `client_request_id`, `tool_name`, `arguments_json`, `status` — `PENDING`/`APPROVED`/`DENIED`/`EXPIRED`, `decided_by`, `decision_note`, `expires_at`, `UNIQUE (run_id, client_request_id)`). Define `proto/approval/v1/approval.proto` and run `make generate`.
+
+- [ ] **Step 3: Implement `ApprovalService`, streaming `ApprovalHandler`, and proxy integration**
+
+  Implement idempotent `RequestAndWatchApproval` (flushing initial `PENDING` frame, clearing HTTP `WriteTimeout` like `WatchRun`, listening on NATS/DB for resolution up to `approval_timeout` default 5m, fail-closed `BLOCKED` on timeout/denial). Emit `agent.events.approval.requested` for Slack/Dashboard notifications. In `InterceptCall` / `mcp.RemoteInterceptor`, execute approved calls directly without requiring a reversible before-state snapshot (best-effort snapshot after approval if supported); in zero-server SQLite mode, fail closed (`BLOCKED`).
+
+- [ ] **Step 4: Verify**
+
+  Run: `make generate && make format && make lint && make build`
+  Expected: Exit 0; `0 issues.`.
+
+---
+
+### Task 16: S3 / Cloudflare R2 Large Snapshot & Inverse-Plan Offload (`pkg/storage`)
 
 **Files:**
 - Create: `pkg/storage/storage.go`, `pkg/storage/s3.go`
@@ -555,7 +664,7 @@
 
 ---
 
-### Task 16: Compliance Audit Exports & SIEM Streaming (`pkg/export`)
+### Task 17: Compliance Audit Exports & SIEM Streaming (`pkg/export`)
 
 **Files:**
 - Create: `pkg/export/export.go`

@@ -12,16 +12,24 @@ import (
 
 type Querier interface {
 	CreateAction(ctx context.Context, arg CreateActionParams) (Action, error)
+	CreateRollbackLease(ctx context.Context, arg CreateRollbackLeaseParams) (RollbackLease, error)
 	CreateRun(ctx context.Context, arg CreateRunParams) (Run, error)
+	DeleteExpiredRollbackLeasesForRun(ctx context.Context, arg DeleteExpiredRollbackLeasesForRunParams) (int64, error)
+	DeleteRollbackLease(ctx context.Context, arg DeleteRollbackLeaseParams) (RollbackLease, error)
+	ExtendRollbackLease(ctx context.Context, arg ExtendRollbackLeaseParams) (RollbackLease, error)
+	GetActiveRollbackLease(ctx context.Context, arg GetActiveRollbackLeaseParams) (RollbackLease, error)
 	GetDashboardStats(ctx context.Context, tenantID pgtype.UUID) (GetDashboardStatsRow, error)
 	GetRun(ctx context.Context, arg GetRunParams) (Run, error)
+	HasActiveRollbackLeaseForRun(ctx context.Context, arg HasActiveRollbackLeaseForRunParams) (bool, error)
 	ListActionsByRun(ctx context.Context, runID pgtype.UUID) ([]Action, error)
 	ListRollbackCandidates(ctx context.Context, runID pgtype.UUID) ([]Action, error)
 	ListRollbackCandidatesAfterSeq(ctx context.Context, arg ListRollbackCandidatesAfterSeqParams) ([]Action, error)
 	ListRunsWithCounts(ctx context.Context, arg ListRunsWithCountsParams) ([]ListRunsWithCountsRow, error)
+	ListTenantIDsWithUnprunedSnapshots(ctx context.Context) ([]pgtype.UUID, error)
 	MarkActionRollbackFailed(ctx context.Context, arg MarkActionRollbackFailedParams) (Action, error)
 	MarkActionRolledBack(ctx context.Context, id pgtype.UUID) (Action, error)
 	NextActionSeqNum(ctx context.Context, runID pgtype.UUID) (int32, error)
+	PruneExpiredActionSnapshots(ctx context.Context, arg PruneExpiredActionSnapshotsParams) (int64, error)
 	UpdateRunStatus(ctx context.Context, arg UpdateRunStatusParams) (Run, error)
 }
 

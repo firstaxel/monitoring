@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -37,6 +38,29 @@ SELECT id, tenant_id, version, config_json, change_note, created_at
 FROM policy_versions
 WHERE tenant_id = ?
 ORDER BY version DESC
+`
+	upsertConnectorSecretSQL = `
+INSERT INTO connector_secrets (org_id, name, ciphertext, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT (org_id, name) DO UPDATE
+SET ciphertext = EXCLUDED.ciphertext,
+    updated_at = EXCLUDED.updated_at
+RETURNING org_id, name, ciphertext, created_at, updated_at
+`
+	getConnectorSecretSQL = `
+SELECT org_id, name, ciphertext, created_at, updated_at
+FROM connector_secrets
+WHERE org_id = ? AND name = ?
+`
+	listConnectorSecretNamesSQL = `
+SELECT name
+FROM connector_secrets
+WHERE org_id = ?
+ORDER BY name ASC
+`
+	deleteConnectorSecretSQL = `
+DELETE FROM connector_secrets
+WHERE org_id = ? AND name = ?
 `
 )
 
@@ -126,6 +150,65 @@ func (q *policyQueries) ListPolicyVersions(ctx context.Context, tenantID pgtype.
 	return items, nil
 }
 
+func (q *policyQueries) UpsertConnectorSecret(ctx context.Context, arg policysqlc.UpsertConnectorSecretParams) (policysqlc.ConnectorSecret, error) {
+	now := formatTime(time.Now().UTC())
+	row := q.db.QueryRowContext(
+		ctx,
+		upsertConnectorSecretSQL,
+		uuidArg(arg.OrgID),
+		arg.Name,
+		arg.Ciphertext,
+		now,
+		now,
+	)
+
+	return scanConnectorSecret(row)
+}
+
+func (q *policyQueries) GetConnectorSecret(ctx context.Context, arg policysqlc.GetConnectorSecretParams) (policysqlc.ConnectorSecret, error) {
+	row := q.db.QueryRowContext(ctx, getConnectorSecretSQL, uuidArg(arg.OrgID), arg.Name)
+
+	return scanConnectorSecret(row)
+}
+
+func (q *policyQueries) ListConnectorSecretNames(ctx context.Context, orgID pgtype.UUID) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listConnectorSecretNamesSQL, uuidArg(orgID))
+	if err != nil {
+		return nil, mapError(err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var items []string
+	for rows.Next() {
+		var name string
+		if scanErr := rows.Scan(&name); scanErr != nil {
+			return nil, mapError(scanErr)
+		}
+
+		items = append(items, name)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, mapError(err)
+	}
+
+	return items, nil
+}
+
+func (q *policyQueries) DeleteConnectorSecret(ctx context.Context, arg policysqlc.DeleteConnectorSecretParams) (int64, error) {
+	res, err := q.db.ExecContext(ctx, deleteConnectorSecretSQL, uuidArg(arg.OrgID), arg.Name)
+	if err != nil {
+		return 0, mapError(err)
+	}
+
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, mapError(err)
+	}
+
+	return affected, nil
+}
+
 type rowScanner interface {
 	Scan(dest ...any) error
 }
@@ -196,5 +279,42 @@ func scanPolicyVersion(s rowScanner) (policysqlc.PolicyVersion, error) {
 		ConfigJson: requiredJSONBytes(configJSON),
 		ChangeNote: scanNullString(changeNote),
 		CreatedAt:  ts,
+	}, nil
+}
+
+func scanConnectorSecret(s rowScanner) (policysqlc.ConnectorSecret, error) {
+	var (
+		orgID      string
+		name       string
+		ciphertext []byte
+		createdAt  string
+		updatedAt  string
+	)
+
+	if err := s.Scan(&orgID, &name, &ciphertext, &createdAt, &updatedAt); err != nil {
+		return policysqlc.ConnectorSecret{}, mapError(err)
+	}
+
+	oid, err := parseUUID(orgID)
+	if err != nil {
+		return policysqlc.ConnectorSecret{}, err
+	}
+
+	created, err := parseTime(createdAt)
+	if err != nil {
+		return policysqlc.ConnectorSecret{}, err
+	}
+
+	updated, err := parseTime(updatedAt)
+	if err != nil {
+		return policysqlc.ConnectorSecret{}, err
+	}
+
+	return policysqlc.ConnectorSecret{
+		OrgID:      oid,
+		Name:       name,
+		Ciphertext: slices.Clone(ciphertext),
+		CreatedAt:  created,
+		UpdatedAt:  updated,
 	}, nil
 }

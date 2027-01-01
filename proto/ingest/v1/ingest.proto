@@ -1,0 +1,113 @@
+syntax = "proto3";
+
+package ingest.v1;
+
+import "google/protobuf/timestamp.proto";
+import "journal/v1/journal.proto";
+import "policy/v1/policy.proto";
+
+message GetEffectivePolicyRequest {
+  optional string tenant_id = 1;
+  optional int32 if_none_match_version = 2;
+}
+
+message GetEffectivePolicyResponse {
+  bool not_modified = 1;
+  policy.v1.Policy policy = 2;
+  int32 version = 3;
+}
+
+message StartRunRequest {
+  optional string tenant_id = 1;
+  string client_name = 2;
+  string target_command = 3;
+  bool dry_run = 4;
+}
+
+message StartRunResponse {
+  journal.v1.Run run = 1;
+}
+
+message RecordActionRequest {
+  optional string tenant_id = 1;
+  string run_id = 2;
+  string tool_name = 3;
+  string adapter_name = 4;
+  string classification = 5;
+  string arguments_json = 6;
+  optional string before_state_json = 7;
+  optional string after_state_json = 8;
+  optional string inverse_plan_json = 9;
+  string status = 10;
+  optional string error_message = 11;
+}
+
+message RecordActionResponse {
+  journal.v1.Action action = 1;
+}
+
+message CompleteRunRequest {
+  optional string tenant_id = 1;
+  string run_id = 2;
+}
+
+message CompleteRunResponse {
+  journal.v1.Run run = 1;
+}
+
+message BeginRollbackRequest {
+  optional string tenant_id = 1;
+  string run_id = 2;
+  optional int32 target_seq_num = 3;
+}
+
+message BeginRollbackResponse {
+  string lease_token = 1;
+  string run_id = 2;
+  string run_status = 3;
+  repeated journal.v1.Action candidates = 4;
+  google.protobuf.Timestamp lease_expires_at = 5;
+  policy.v1.Policy policy = 6;
+}
+
+message ReportRollbackStepRequest {
+  optional string tenant_id = 1;
+  string run_id = 2;
+  string lease_token = 3;
+  string action_id = 4;
+  string status = 5;
+  optional string error_message = 6;
+}
+
+message ReportRollbackStepResponse {
+  journal.v1.RollbackStepResult step = 1;
+  google.protobuf.Timestamp lease_expires_at = 2;
+}
+
+message FinishRollbackRequest {
+  optional string tenant_id = 1;
+  string run_id = 2;
+  string lease_token = 3;
+  bool aborted = 4;
+  optional string error_message = 5;
+}
+
+message FinishRollbackResponse {
+  string run_id = 1;
+  string run_status = 2;
+  int32 rolled_back_count = 3;
+  int32 skipped_count = 4;
+  optional string error_message = 5;
+}
+
+// IngestService supports remote agent-undo proxy interception and coordinated
+// local rollback write-back without exposing database credentials to clients.
+service IngestService {
+  rpc GetEffectivePolicy(GetEffectivePolicyRequest) returns (GetEffectivePolicyResponse);
+  rpc StartRun(StartRunRequest) returns (StartRunResponse);
+  rpc RecordAction(RecordActionRequest) returns (RecordActionResponse);
+  rpc CompleteRun(CompleteRunRequest) returns (CompleteRunResponse);
+  rpc BeginRollback(BeginRollbackRequest) returns (BeginRollbackResponse);
+  rpc ReportRollbackStep(ReportRollbackStepRequest) returns (ReportRollbackStepResponse);
+  rpc FinishRollback(FinishRollbackRequest) returns (FinishRollbackResponse);
+}
