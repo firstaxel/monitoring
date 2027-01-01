@@ -28,6 +28,7 @@ import (
 	"github.com/firstaxel/monitoring/pkg/db/migrate"
 	"github.com/firstaxel/monitoring/pkg/retry"
 	"github.com/firstaxel/monitoring/pkg/service"
+	"github.com/firstaxel/monitoring/pkg/state"
 )
 
 // Migrations embeds the SQL migration files for the local SQLite schema.
@@ -43,6 +44,9 @@ const (
 	openRetryMaxAttempts      = 8
 	openRetryInitialDelay     = 25 * time.Millisecond
 	openRetryMaxDelay         = 500 * time.Millisecond
+	initLockMaxAttempts       = 40
+	initLockInitialDelay      = 15 * time.Millisecond
+	initLockMaxDelay          = 250 * time.Millisecond
 
 	// Fixed-width UTC RFC3339Nano format ensures lexicographic ordering matches
 	// chronological ordering across SQLite TEXT columns.
@@ -96,12 +100,31 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	isMemory := isMemoryDSN(trimmed)
 	isPlainFile := !isMemory && !strings.HasPrefix(trimmed, "file:")
 	if isPlainFile {
+		if info, statErr := os.Stat(trimmed); statErr == nil && info.IsDir() {
+			return nil, fmt.Errorf("sqlite: database path %q is a directory", trimmed)
+		}
+
 		dir := filepath.Dir(trimmed)
 		if dir != "" && dir != "." {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return nil, fmt.Errorf("create sqlite directory %q: %w", dir, err)
 			}
 		}
+
+		// Serialize WAL initialization and goose migrations across concurrent
+		// goroutines and CLI processes booting against the same SQLite file.
+		initLock, lockErr := acquireInitLock(ctx, trimmed)
+		if lockErr != nil {
+			return nil, lockErr
+		}
+		defer func() {
+			if closeErr := initLock.Close(); closeErr != nil {
+				slog.WarnContext(ctx, "failed to release sqlite init lock",
+					slog.String("db_path", trimmed),
+					slog.Any("error", closeErr),
+				)
+			}
+		}()
 	}
 
 	dsn := buildDSN(trimmed, isMemory, isPlainFile)
@@ -482,6 +505,24 @@ func newLockOwnerID() (string, error) {
 	}
 
 	return hex.EncodeToString(b[:]), nil
+}
+
+func acquireInitLock(ctx context.Context, dbPath string) (*state.File[struct{}], error) {
+	lockFile, err := retry.DoValue(ctx, func(_ context.Context) (*state.File[struct{}], error) {
+		return state.Open[struct{}](dbPath + ".init")
+	},
+		retry.WithMaxAttempts(initLockMaxAttempts),
+		retry.WithInitialDelay(initLockInitialDelay),
+		retry.WithMaxDelay(initLockMaxDelay),
+		retry.WithRetryIf(func(err error) bool {
+			return err != nil && strings.Contains(err.Error(), "acquire state lock")
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("acquire sqlite init lock for %q: %w", dbPath, err)
+	}
+
+	return lockFile, nil
 }
 
 func isSQLiteBusy(err error) bool {
