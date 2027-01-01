@@ -131,7 +131,7 @@ func (b *MemoryBus) Publish(ctx context.Context, subject string, msg Message) er
 	prepared := cloneMessageForPublish(ctx, trimmedSubject, msg)
 	for i, sub := range targets {
 		delivery := prepared
-		if i > 0 {
+		if i < len(targets)-1 {
 			delivery = cloneMessage(prepared)
 		}
 		select {
@@ -337,7 +337,7 @@ func (b *MemoryBus) routeToDLQ(
 
 	for i, target := range targets {
 		delivery := dlqMsg
-		if i > 0 {
+		if i < len(targets)-1 {
 			delivery = cloneMessage(dlqMsg)
 		}
 		select {
