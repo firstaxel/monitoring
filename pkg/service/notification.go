@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	null "github.com/aarondl/null/v9"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -424,7 +425,7 @@ func (s *NotificationService) CreateAlertRule(ctx context.Context, req CreateAle
 	if len(toolPattern) > maxToolPatternLen {
 		return AlertRule{}, validationError(fmt.Sprintf("tool_pattern must not exceed %d characters", maxToolPatternLen))
 	}
-	if _, matchErr := path.Match(toolPattern, ""); matchErr != nil {
+	if err := validateToolPattern(toolPattern); err != nil {
 		return AlertRule{}, validationError(fmt.Sprintf("invalid tool_pattern %q", toolPattern))
 	}
 
@@ -943,7 +944,7 @@ func (s *NotificationService) createAndEnqueueDelivery(
 		return notificationsqlc.NotificationDelivery{}, err
 	}
 
-	delivery, err := s.repo.CreateDelivery(ctx, notificationsqlc.CreateDeliveryParams{
+	row, err := s.repo.GetOrCreateDelivery(ctx, notificationsqlc.GetOrCreateDeliveryParams{
 		ID:        deliveryID,
 		OrgID:     event.orgID,
 		ChannelID: channel.ID,
@@ -954,6 +955,14 @@ func (s *NotificationService) createAndEnqueueDelivery(
 	if err != nil {
 		return notificationsqlc.NotificationDelivery{}, fmt.Errorf("create notification delivery: %w", err)
 	}
+
+	delivery := notificationsqlc.NotificationDelivery(row)
+	if delivery.Status == DeliveryStatusDelivered {
+		return delivery, nil
+	}
+
+	deliveryID = delivery.ID
+	deliveryIDStr := formatUUID(deliveryID)
 
 	env := events.Envelope{
 		EventID:    formatUUID(event.eventID),
@@ -985,7 +994,7 @@ func (s *NotificationService) createAndEnqueueDelivery(
 			Template:   event.templateName,
 			Data:       event.emailData,
 			ChannelID:  formatUUID(channel.ID),
-			DeliveryID: formatUUID(deliveryID),
+			DeliveryID: deliveryIDStr,
 		}
 
 		subject = events.SubjectJobsEmailSend
@@ -1016,7 +1025,7 @@ func (s *NotificationService) createAndEnqueueDelivery(
 		job := events.WebhookJob{
 			Envelope:   env,
 			ChannelID:  formatUUID(channel.ID),
-			DeliveryID: formatUUID(deliveryID),
+			DeliveryID: deliveryIDStr,
 			Kind:       channel.Kind,
 			EventType:  event.eventType,
 			Payload:    payload,
@@ -1029,6 +1038,11 @@ func (s *NotificationService) createAndEnqueueDelivery(
 			return notificationsqlc.NotificationDelivery{}, err
 		}
 	}
+
+	// Use the per-delivery ID as Nats-Msg-Id so fan-out to multiple channels
+	// for the same domain event is never deduplicated away, while retries of
+	// the same (channel_id, event_id) reuse deliveryID and deduplicate cleanly.
+	msg.ID = deliveryIDStr
 
 	if err := s.bus.Publish(ctx, subject, msg); err != nil {
 		s.markDeliveryEnqueueFailed(ctx, event.orgID, deliveryID, sanitizeDeliveryError(err))
@@ -1053,13 +1067,11 @@ func (s *NotificationService) recordFailedDelivery(
 		return
 	}
 
-	if _, err := s.repo.CreateDelivery(persistCtx, notificationsqlc.CreateDeliveryParams{
+	if _, err := s.repo.UpsertFailedDelivery(persistCtx, notificationsqlc.UpsertFailedDeliveryParams{
 		ID:        deliveryID,
 		OrgID:     orgID,
 		ChannelID: channelID,
 		EventID:   eventID,
-		Status:    DeliveryStatusFailed,
-		Attempts:  0,
 		LastError: null.StringFrom(truncateText(errMsg, maxDeliveryErrorLen)),
 	}); err != nil {
 		slog.ErrorContext(ctx, "failed to record failed notification delivery",
@@ -1584,6 +1596,83 @@ func normalizeEventTime(t time.Time) time.Time {
 	}
 
 	return t.UTC()
+}
+
+// validateToolPattern checks that pattern is syntactically valid for path.Match
+// across every segment and character without stopping on the first mismatch.
+func validateToolPattern(pattern string) error {
+	for i := 0; i < len(pattern); {
+		switch pattern[i] {
+		case '/', '*', '?':
+			i++
+		case '\\':
+			i++
+			if i >= len(pattern) {
+				return path.ErrBadPattern
+			}
+			_, size := utf8.DecodeRuneInString(pattern[i:])
+			i += size
+		case '[':
+			i++
+			if i < len(pattern) && pattern[i] == '^' {
+				i++
+			}
+			if err := validatePatternCharClass(pattern, &i); err != nil {
+				return err
+			}
+		default:
+			_, size := utf8.DecodeRuneInString(pattern[i:])
+			i += size
+		}
+	}
+
+	return nil
+}
+
+func validatePatternCharClass(pattern string, idx *int) error {
+	for first := true; *idx < len(pattern); first = false {
+		if pattern[*idx] == ']' && !first {
+			*idx++
+			return nil
+		}
+
+		if err := consumePatternClassRune(pattern, idx); err != nil {
+			return err
+		}
+
+		if *idx < len(pattern) && pattern[*idx] == '-' {
+			*idx++
+			if err := consumePatternClassRune(pattern, idx); err != nil {
+				return err
+			}
+		}
+	}
+
+	return path.ErrBadPattern
+}
+
+func consumePatternClassRune(pattern string, idx *int) error {
+	if *idx >= len(pattern) {
+		return path.ErrBadPattern
+	}
+
+	switch pattern[*idx] {
+	case '-', ']', '/':
+		return path.ErrBadPattern
+	case '\\':
+		*idx++
+		if *idx >= len(pattern) {
+			return path.ErrBadPattern
+		}
+	}
+
+	r, size := utf8.DecodeRuneInString(pattern[*idx:])
+	if r == '/' {
+		return path.ErrBadPattern
+	}
+	*idx += size
+
+	return nil
 }
 
 func matchesToolPattern(ctx context.Context, rule notificationsqlc.ListEnabledAlertRulesByOrgAndEventRow, toolName string) bool {

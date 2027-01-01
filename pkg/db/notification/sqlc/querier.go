@@ -19,12 +19,14 @@ type Querier interface {
 	GetAlertRuleByIDAndOrg(ctx context.Context, arg GetAlertRuleByIDAndOrgParams) (AlertRule, error)
 	GetChannelByIDAndOrg(ctx context.Context, arg GetChannelByIDAndOrgParams) (NotificationChannel, error)
 	GetDeliveryByIDAndOrg(ctx context.Context, arg GetDeliveryByIDAndOrgParams) (NotificationDelivery, error)
+	GetOrCreateDelivery(ctx context.Context, arg GetOrCreateDeliveryParams) (GetOrCreateDeliveryRow, error)
 	ListAlertRulesByOrg(ctx context.Context, orgID pgtype.UUID) ([]AlertRule, error)
 	ListChannelsByOrg(ctx context.Context, orgID pgtype.UUID) ([]NotificationChannel, error)
 	ListDeliveriesByOrg(ctx context.Context, arg ListDeliveriesByOrgParams) ([]NotificationDelivery, error)
 	ListEnabledAlertRulesByOrgAndEvent(ctx context.Context, arg ListEnabledAlertRulesByOrgAndEventParams) ([]ListEnabledAlertRulesByOrgAndEventRow, error)
 	MarkDeliveryEnqueueFailed(ctx context.Context, arg MarkDeliveryEnqueueFailedParams) (NotificationDelivery, error)
 	UpdateDeliveryAttempt(ctx context.Context, arg UpdateDeliveryAttemptParams) (NotificationDelivery, error)
+	UpsertFailedDelivery(ctx context.Context, arg UpsertFailedDeliveryParams) (NotificationDelivery, error)
 }
 
 var _ Querier = (*Queries)(nil)

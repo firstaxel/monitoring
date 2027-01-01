@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -369,6 +370,8 @@ func isRetryableError(err error) bool {
 		errors.Is(err, io.ErrUnexpectedEOF)
 }
 
+const maxRetryAfterSecs = int64(math.MaxInt64 / time.Second)
+
 func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -378,6 +381,9 @@ func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
 	if secs, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
 		if secs <= 0 {
 			return 0, true
+		}
+		if secs > maxRetryAfterSecs {
+			return time.Duration(math.MaxInt64), true
 		}
 
 		return time.Duration(secs) * time.Second, true

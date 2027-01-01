@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/mail"
 	"strconv"
@@ -144,6 +145,8 @@ func validateCustomHeaders(headers map[string]string, reserved map[string]bool) 
 	return nil
 }
 
+const maxRetryAfterSecs = int64(math.MaxInt64 / time.Second)
+
 func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -153,6 +156,9 @@ func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
 	if secs, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
 		if secs <= 0 {
 			return 0, true
+		}
+		if secs > maxRetryAfterSecs {
+			return time.Duration(math.MaxInt64), true
 		}
 
 		return time.Duration(secs) * time.Second, true

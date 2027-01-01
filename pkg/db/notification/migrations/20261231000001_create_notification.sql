@@ -28,7 +28,8 @@ CREATE TABLE notification_deliveries (
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    delivered_at TIMESTAMPTZ
+    delivered_at TIMESTAMPTZ,
+    CONSTRAINT uq_notification_deliveries_channel_event UNIQUE (channel_id, event_id)
 );
 
 CREATE INDEX idx_notification_channels_org_created ON notification_channels (org_id, created_at DESC, id DESC);

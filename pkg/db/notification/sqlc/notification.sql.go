@@ -243,6 +243,69 @@ func (q *Queries) GetDeliveryByIDAndOrg(ctx context.Context, arg GetDeliveryByID
 	return i, err
 }
 
+const getOrCreateDelivery = `-- name: GetOrCreateDelivery :one
+WITH inserted AS (
+    INSERT INTO notification_deliveries (id, org_id, channel_id, event_id, status, attempts, last_error)
+    VALUES ($1, $2, $3, $4, $5, $6, $7)
+    ON CONFLICT (channel_id, event_id) DO NOTHING
+    RETURNING id, org_id, channel_id, event_id, status, attempts, last_error, created_at, delivered_at
+)
+SELECT id, org_id, channel_id, event_id, status, attempts, last_error, created_at, delivered_at
+FROM inserted
+UNION ALL
+SELECT id, org_id, channel_id, event_id, status, attempts, last_error, created_at, delivered_at
+FROM notification_deliveries
+WHERE channel_id = $3 AND event_id = $4 AND org_id = $2
+LIMIT 1
+`
+
+type GetOrCreateDeliveryParams struct {
+	ID        pgtype.UUID `json:"id"`
+	OrgID     pgtype.UUID `json:"orgId"`
+	ChannelID pgtype.UUID `json:"channelId"`
+	EventID   pgtype.UUID `json:"eventId"`
+	Status    string      `json:"status"`
+	Attempts  int32       `json:"attempts"`
+	LastError null.String `json:"lastError"`
+}
+
+type GetOrCreateDeliveryRow struct {
+	ID          pgtype.UUID        `json:"id"`
+	OrgID       pgtype.UUID        `json:"orgId"`
+	ChannelID   pgtype.UUID        `json:"channelId"`
+	EventID     pgtype.UUID        `json:"eventId"`
+	Status      string             `json:"status"`
+	Attempts    int32              `json:"attempts"`
+	LastError   null.String        `json:"lastError"`
+	CreatedAt   pgtype.Timestamptz `json:"createdAt"`
+	DeliveredAt pgtype.Timestamptz `json:"deliveredAt"`
+}
+
+func (q *Queries) GetOrCreateDelivery(ctx context.Context, arg GetOrCreateDeliveryParams) (GetOrCreateDeliveryRow, error) {
+	row := q.db.QueryRow(ctx, getOrCreateDelivery,
+		arg.ID,
+		arg.OrgID,
+		arg.ChannelID,
+		arg.EventID,
+		arg.Status,
+		arg.Attempts,
+		arg.LastError,
+	)
+	var i GetOrCreateDeliveryRow
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.ChannelID,
+		&i.EventID,
+		&i.Status,
+		&i.Attempts,
+		&i.LastError,
+		&i.CreatedAt,
+		&i.DeliveredAt,
+	)
+	return i, err
+}
+
 const listAlertRulesByOrg = `-- name: ListAlertRulesByOrg :many
 SELECT id, org_id, channel_id, event_type, tool_pattern, enabled, created_at
 FROM alert_rules
@@ -498,6 +561,50 @@ func (q *Queries) UpdateDeliveryAttempt(ctx context.Context, arg UpdateDeliveryA
 		arg.LastError,
 		arg.ID,
 		arg.OrgID,
+	)
+	var i NotificationDelivery
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.ChannelID,
+		&i.EventID,
+		&i.Status,
+		&i.Attempts,
+		&i.LastError,
+		&i.CreatedAt,
+		&i.DeliveredAt,
+	)
+	return i, err
+}
+
+const upsertFailedDelivery = `-- name: UpsertFailedDelivery :one
+INSERT INTO notification_deliveries (id, org_id, channel_id, event_id, status, attempts, last_error)
+VALUES ($1, $2, $3, $4, 'FAILED', 0, $5::text)
+ON CONFLICT (channel_id, event_id) DO UPDATE
+SET last_error = EXCLUDED.last_error,
+    status = CASE
+        WHEN notification_deliveries.status = 'DELIVERED' THEN notification_deliveries.status
+        ELSE 'FAILED'
+    END
+WHERE notification_deliveries.org_id = EXCLUDED.org_id
+RETURNING id, org_id, channel_id, event_id, status, attempts, last_error, created_at, delivered_at
+`
+
+type UpsertFailedDeliveryParams struct {
+	ID        pgtype.UUID `json:"id"`
+	OrgID     pgtype.UUID `json:"orgId"`
+	ChannelID pgtype.UUID `json:"channelId"`
+	EventID   pgtype.UUID `json:"eventId"`
+	LastError null.String `json:"lastError"`
+}
+
+func (q *Queries) UpsertFailedDelivery(ctx context.Context, arg UpsertFailedDeliveryParams) (NotificationDelivery, error) {
+	row := q.db.QueryRow(ctx, upsertFailedDelivery,
+		arg.ID,
+		arg.OrgID,
+		arg.ChannelID,
+		arg.EventID,
+		arg.LastError,
 	)
 	var i NotificationDelivery
 	err := row.Scan(

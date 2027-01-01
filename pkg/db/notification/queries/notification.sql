@@ -64,6 +64,33 @@ INSERT INTO notification_deliveries (id, org_id, channel_id, event_id, status, a
 VALUES ($1, $2, $3, $4, $5, $6, $7)
 RETURNING id, org_id, channel_id, event_id, status, attempts, last_error, created_at, delivered_at;
 
+-- name: GetOrCreateDelivery :one
+WITH inserted AS (
+    INSERT INTO notification_deliveries (id, org_id, channel_id, event_id, status, attempts, last_error)
+    VALUES ($1, $2, $3, $4, $5, $6, $7)
+    ON CONFLICT (channel_id, event_id) DO NOTHING
+    RETURNING id, org_id, channel_id, event_id, status, attempts, last_error, created_at, delivered_at
+)
+SELECT id, org_id, channel_id, event_id, status, attempts, last_error, created_at, delivered_at
+FROM inserted
+UNION ALL
+SELECT id, org_id, channel_id, event_id, status, attempts, last_error, created_at, delivered_at
+FROM notification_deliveries
+WHERE channel_id = $3 AND event_id = $4 AND org_id = $2
+LIMIT 1;
+
+-- name: UpsertFailedDelivery :one
+INSERT INTO notification_deliveries (id, org_id, channel_id, event_id, status, attempts, last_error)
+VALUES ($1, $2, $3, $4, 'FAILED', 0, sqlc.narg('last_error')::text)
+ON CONFLICT (channel_id, event_id) DO UPDATE
+SET last_error = EXCLUDED.last_error,
+    status = CASE
+        WHEN notification_deliveries.status = 'DELIVERED' THEN notification_deliveries.status
+        ELSE 'FAILED'
+    END
+WHERE notification_deliveries.org_id = EXCLUDED.org_id
+RETURNING id, org_id, channel_id, event_id, status, attempts, last_error, created_at, delivered_at;
+
 -- name: GetDeliveryByIDAndOrg :one
 SELECT id, org_id, channel_id, event_id, status, attempts, last_error, created_at, delivered_at
 FROM notification_deliveries
