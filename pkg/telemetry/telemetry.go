@@ -56,9 +56,9 @@ type Config struct {
 	// outbound connections or exporter goroutines.
 	OTLPEndpoint string
 	// OTLPInsecure controls plaintext gRPC transport for plain host:port
-	// endpoints. Endpoints with http:// always use plaintext and plain
-	// host:port endpoints default to plaintext; endpoints with https:// always
-	// use TLS and fail validation if OTLPInsecure is true.
+	// endpoints (defaults to false, requiring TLS). Endpoints with http://
+	// always use plaintext; endpoints with https:// always use TLS and fail
+	// validation if OTLPInsecure is true.
 	OTLPInsecure bool
 }
 
@@ -356,14 +356,12 @@ func newOTLPTracerProvider(
 	endpoint string,
 	insecure bool,
 ) (*sdktrace.TracerProvider, error) {
-	opts := []otlptracegrpc.Option{
-		otlptracegrpc.WithEndpoint(endpoint),
-	}
+	endpointURL := "https://" + endpoint
 	if insecure {
-		opts = append(opts, otlptracegrpc.WithInsecure())
+		endpointURL = "http://" + endpoint
 	}
 
-	exporter, err := otlptracegrpc.New(ctx, opts...)
+	exporter, err := otlptracegrpc.New(ctx, otlptracegrpc.WithEndpointURL(endpointURL))
 	if err != nil {
 		return nil, fmt.Errorf("telemetry: create otlp grpc trace exporter: %w", err)
 	}
@@ -408,6 +406,10 @@ func parseOTLPEndpoint(raw string, insecureFlag bool) (endpoint string, insecure
 
 	if u.Hostname() == "" {
 		return "", false, errors.New("telemetry: otlp endpoint host is empty")
+	}
+
+	if !hasScheme {
+		return u.Host, insecureFlag, nil
 	}
 
 	switch strings.ToLower(u.Scheme) {
