@@ -76,7 +76,7 @@ INSERT INTO actions (
     created_at
 )
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-RETURNING id, run_id, seq_num, tool_name, adapter_name, classification, arguments_json, before_state_json, after_state_json, inverse_plan_json, status, error_message, created_at, rolled_back_at
+RETURNING id, run_id, seq_num, tool_name, adapter_name, classification, arguments_json, before_state_json, after_state_json, inverse_plan_json, status, error_message, created_at, rolled_back_at, snapshots_pruned_at
 `
 	nextActionSeqNumSQL = `
 SELECT CAST(COALESCE(MAX(seq_num), 0) AS INTEGER) + 1 AS next_seq_num
@@ -98,7 +98,8 @@ SELECT
     status,
     error_message,
     created_at,
-    rolled_back_at
+    rolled_back_at,
+    snapshots_pruned_at
 FROM actions
 WHERE run_id = ?
 ORDER BY seq_num ASC
@@ -118,7 +119,8 @@ SELECT
     status,
     error_message,
     created_at,
-    rolled_back_at
+    rolled_back_at,
+    snapshots_pruned_at
 FROM actions
 WHERE run_id = ?
   AND status IN ('EXECUTED', 'ROLLBACK_FAILED')
@@ -140,7 +142,8 @@ SELECT
     status,
     error_message,
     created_at,
-    rolled_back_at
+    rolled_back_at,
+    snapshots_pruned_at
 FROM actions
 WHERE run_id = ?
   AND seq_num > ?
@@ -154,14 +157,41 @@ SET status = 'ROLLED_BACK',
     rolled_back_at = ?,
     error_message = NULL
 WHERE id = ?
-RETURNING id, run_id, seq_num, tool_name, adapter_name, classification, arguments_json, before_state_json, after_state_json, inverse_plan_json, status, error_message, created_at, rolled_back_at
+RETURNING id, run_id, seq_num, tool_name, adapter_name, classification, arguments_json, before_state_json, after_state_json, inverse_plan_json, status, error_message, created_at, rolled_back_at, snapshots_pruned_at
 `
 	markActionRollbackFailedSQL = `
 UPDATE actions
 SET status = 'ROLLBACK_FAILED',
     error_message = ?
 WHERE id = ?
-RETURNING id, run_id, seq_num, tool_name, adapter_name, classification, arguments_json, before_state_json, after_state_json, inverse_plan_json, status, error_message, created_at, rolled_back_at
+RETURNING id, run_id, seq_num, tool_name, adapter_name, classification, arguments_json, before_state_json, after_state_json, inverse_plan_json, status, error_message, created_at, rolled_back_at, snapshots_pruned_at
+`
+	listTenantIDsWithUnprunedSnapshotsSQL = `
+SELECT DISTINCT r.tenant_id
+FROM runs r
+JOIN actions a ON a.run_id = r.id
+WHERE a.snapshots_pruned_at IS NULL
+  AND (
+      a.before_state_json IS NOT NULL
+      OR a.after_state_json IS NOT NULL
+      OR a.inverse_plan_json IS NOT NULL
+  )
+ORDER BY r.tenant_id ASC
+`
+	pruneExpiredActionSnapshotsSQL = `
+UPDATE actions
+SET before_state_json = NULL,
+    after_state_json = NULL,
+    inverse_plan_json = NULL,
+    snapshots_pruned_at = ?
+WHERE run_id IN (SELECT id FROM runs WHERE tenant_id = ?)
+  AND created_at < ?
+  AND snapshots_pruned_at IS NULL
+  AND (
+      before_state_json IS NOT NULL
+      OR after_state_json IS NOT NULL
+      OR inverse_plan_json IS NOT NULL
+  )
 `
 )
 
@@ -320,6 +350,59 @@ func (q *journalQueries) MarkActionRollbackFailed(ctx context.Context, arg journ
 	return scanAction(row)
 }
 
+func (q *journalQueries) ListTenantIDsWithUnprunedSnapshots(ctx context.Context) ([]pgtype.UUID, error) {
+	rows, err := q.db.QueryContext(ctx, listTenantIDsWithUnprunedSnapshotsSQL)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var tenantIDs []pgtype.UUID
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, mapError(err)
+		}
+
+		tid, err := parseUUID(raw)
+		if err != nil {
+			return nil, err
+		}
+
+		tenantIDs = append(tenantIDs, tid)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, mapError(err)
+	}
+
+	return tenantIDs, nil
+}
+
+func (q *journalQueries) PruneExpiredActionSnapshots(ctx context.Context, arg journalsqlc.PruneExpiredActionSnapshotsParams) (int64, error) {
+	if !arg.TenantID.Valid || !arg.CreatedAt.Valid {
+		return 0, nil
+	}
+
+	res, err := q.db.ExecContext(
+		ctx,
+		pruneExpiredActionSnapshotsSQL,
+		formatTime(time.Now().UTC()),
+		uuidArg(arg.TenantID),
+		formatTime(arg.CreatedAt.Time),
+	)
+	if err != nil {
+		return 0, mapError(err)
+	}
+
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, mapError(err)
+	}
+
+	return affected, nil
+}
+
 func (q *journalQueries) queryActions(ctx context.Context, query string, args ...any) ([]journalsqlc.Action, error) {
 	rows, err := q.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -448,20 +531,21 @@ func scanRunWithCounts(s rowScanner) (journalsqlc.ListRunsWithCountsRow, error) 
 
 func scanAction(s rowScanner) (journalsqlc.Action, error) {
 	var (
-		id              string
-		runID           string
-		seqNum          int32
-		toolName        string
-		adapterName     string
-		classification  string
-		argumentsJSON   string
-		beforeStateJSON sql.NullString
-		afterStateJSON  sql.NullString
-		inversePlanJSON sql.NullString
-		status          string
-		errorMessage    sql.NullString
-		createdAt       string
-		rolledBackAt    sql.NullString
+		id                string
+		runID             string
+		seqNum            int32
+		toolName          string
+		adapterName       string
+		classification    string
+		argumentsJSON     string
+		beforeStateJSON   sql.NullString
+		afterStateJSON    sql.NullString
+		inversePlanJSON   sql.NullString
+		status            string
+		errorMessage      sql.NullString
+		createdAt         string
+		rolledBackAt      sql.NullString
+		snapshotsPrunedAt sql.NullString
 	)
 
 	if err := s.Scan(
@@ -479,6 +563,7 @@ func scanAction(s rowScanner) (journalsqlc.Action, error) {
 		&errorMessage,
 		&createdAt,
 		&rolledBackAt,
+		&snapshotsPrunedAt,
 	); err != nil {
 		return journalsqlc.Action{}, mapError(err)
 	}
@@ -503,20 +588,26 @@ func scanAction(s rowScanner) (journalsqlc.Action, error) {
 		return journalsqlc.Action{}, err
 	}
 
+	snapshotsPrunedTS, err := parseNullableTime(snapshotsPrunedAt)
+	if err != nil {
+		return journalsqlc.Action{}, err
+	}
+
 	return journalsqlc.Action{
-		ID:              aid,
-		RunID:           rid,
-		SeqNum:          seqNum,
-		ToolName:        toolName,
-		AdapterName:     adapterName,
-		Classification:  classification,
-		ArgumentsJson:   requiredJSONBytes(argumentsJSON),
-		BeforeStateJson: optionalJSONBytes(beforeStateJSON),
-		AfterStateJson:  optionalJSONBytes(afterStateJSON),
-		InversePlanJson: optionalJSONBytes(inversePlanJSON),
-		Status:          status,
-		ErrorMessage:    scanNullString(errorMessage),
-		CreatedAt:       createdTS,
-		RolledBackAt:    rolledBackTS,
+		ID:                aid,
+		RunID:             rid,
+		SeqNum:            seqNum,
+		ToolName:          toolName,
+		AdapterName:       adapterName,
+		Classification:    classification,
+		ArgumentsJson:     requiredJSONBytes(argumentsJSON),
+		BeforeStateJson:   optionalJSONBytes(beforeStateJSON),
+		AfterStateJson:    optionalJSONBytes(afterStateJSON),
+		InversePlanJson:   optionalJSONBytes(inversePlanJSON),
+		Status:            status,
+		ErrorMessage:      scanNullString(errorMessage),
+		CreatedAt:         createdTS,
+		RolledBackAt:      rolledBackTS,
+		SnapshotsPrunedAt: snapshotsPrunedTS,
 	}, nil
 }

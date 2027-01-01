@@ -19,9 +19,11 @@ type Querier interface {
 	ListRollbackCandidates(ctx context.Context, runID pgtype.UUID) ([]Action, error)
 	ListRollbackCandidatesAfterSeq(ctx context.Context, arg ListRollbackCandidatesAfterSeqParams) ([]Action, error)
 	ListRunsWithCounts(ctx context.Context, arg ListRunsWithCountsParams) ([]ListRunsWithCountsRow, error)
+	ListTenantIDsWithUnprunedSnapshots(ctx context.Context) ([]pgtype.UUID, error)
 	MarkActionRollbackFailed(ctx context.Context, arg MarkActionRollbackFailedParams) (Action, error)
 	MarkActionRolledBack(ctx context.Context, id pgtype.UUID) (Action, error)
 	NextActionSeqNum(ctx context.Context, runID pgtype.UUID) (int32, error)
+	PruneExpiredActionSnapshots(ctx context.Context, arg PruneExpiredActionSnapshotsParams) (int64, error)
 	UpdateRunStatus(ctx context.Context, arg UpdateRunStatusParams) (Run, error)
 }
 
