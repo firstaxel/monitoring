@@ -25,6 +25,7 @@ type Config struct {
 	DatabaseURL        string        `env:"DATABASE_URL"`
 	PolicyDBURL        string        `env:"POLICY_DATABASE_URL"`
 	JournalDBURL       string        `env:"JOURNAL_DATABASE_URL"`
+	AutoMigrate        bool          `env:"AUTO_MIGRATE,default=false"`
 	DefaultTenantID    string        `env:"DEFAULT_TENANT_ID,default=00000000-0000-0000-0000-000000000000"`
 	CORSAllowedOrigins string        `env:"CORS_ALLOWED_ORIGINS"`
 	TargetDatabaseURL  string        `env:"TARGET_DATABASE_URL"`
