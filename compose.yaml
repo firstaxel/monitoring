@@ -50,5 +50,42 @@ services:
       timeout: 5s
       retries: 5
 
+  nats:
+    image: nats:2.11-alpine
+    profiles: ["platform"]
+    command: ["-js", "-m", "8222", "-sd", "/data"]
+    ports:
+      - "127.0.0.1:4222:4222"
+      - "127.0.0.1:8222:8222"
+    volumes:
+      - monitoring-nats-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8222/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:8-alpine
+    profiles: ["platform"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - monitoring-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  mailpit:
+    image: axllent/mailpit:latest
+    profiles: ["platform"]
+    ports:
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:8025:8025"
+
 volumes:
   monitoring-postgres-data:
+  monitoring-nats-data:
+  monitoring-redis-data:
