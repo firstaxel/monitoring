@@ -169,7 +169,7 @@ WHERE id = $1 AND revoked_at IS NULL;
 -- name: RevokeSessionByRefreshTokenHash :execrows
 UPDATE sessions
 SET revoked_at = NOW()
-WHERE refresh_token_hash = $1 AND revoked_at IS NULL;
+WHERE refresh_token_hash = $1 AND user_id = $2 AND revoked_at IS NULL;
 
 -- name: DeleteExpiredSessions :execrows
 DELETE FROM sessions

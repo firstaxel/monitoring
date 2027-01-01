@@ -545,6 +545,12 @@
 
 ## Wave 3: Paid Team Differentiation
 
+### Wave 3 Polish & Cleanup Backlog (Deferred from Wave 2)
+
+- **Auth/Crypto:** stricter PHC Argon2id parsing, `verifyJWT` `.Strict()` base64 / `Iat <= 0`, `users.email` lowercase `CHECK`, unverified OAuth verification token, `authenticateAPIKey` defer `cancel()`, optional `secretbox` GCM AAD helpers, `cloneRPCPolicy` role-case normalization, `ListConnectorSecretNames` empty slice vs `nil`.
+- **Events/Notify/Billing/CLI:** `MemoryBus` struct map key & cloning `msg` across retries, `middleware/ratelimit.go` short-circuiting canceled contexts before `failOpen`, rune-boundary error truncation, `enforcer.go` float64 clamp before `int(...)` & selective `markWarned` pruning, `notification_deliveries` composite tenant FKs, `consumers.go` keeping `outMsg.ID = env.EventID`, `PollDeviceAuth` honoring `Retry-After`, preserving `listErr` in `verifyRemoteAPIKey`, aligning `whoami` `includePolicyDB`, strict reverse `seq_num` check on remote step reports.
+- **Infra/Observability:** Prometheus scrape config targeting internal `:9091` endpoints, container healthchecks on `mailpit`/`jaeger`/`prometheus`/`grafana`, removing unused `keystore_db` from `scripts/init-dbs.sql`.
+
 ### Task 15: Human-in-the-Loop Approvals (`proto/approval/v1`, `pkg/db/approval`)
 
 **Files:**

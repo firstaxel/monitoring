@@ -437,10 +437,8 @@ func buildBilling(
 		opts = append(opts, service.WithBillingWebhookSecret(webhookSecret))
 	}
 
-	if meterEvent := strings.TrimSpace(cfg.StripeMeterEventName); meterEvent != "" && meterEvent != billing.MetricActionsIntercepted {
-		slog.WarnContext(ctx, "ignoring STRIPE_METER_EVENT_NAME because BillingService emits bucket metric names",
-			slog.String("configured_meter_event_name", meterEvent),
-		)
+	if meterEvent := strings.TrimSpace(cfg.StripeMeterEventName); meterEvent != "" {
+		opts = append(opts, service.WithStripeMeterEventName(meterEvent))
 	}
 
 	billingSvc := service.NewBillingService(billingDB, opts...)

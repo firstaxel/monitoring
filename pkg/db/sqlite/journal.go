@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	null "github.com/aarondl/null/v9"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	journalsqlc "github.com/firstaxel/monitoring/pkg/db/journal/sqlc"
@@ -192,6 +193,48 @@ WHERE run_id IN (SELECT id FROM runs WHERE tenant_id = ?)
       OR after_state_json IS NOT NULL
       OR inverse_plan_json IS NOT NULL
   )
+`
+	deleteExpiredRollbackLeasesForRunSQL = `
+DELETE FROM rollback_leases
+WHERE run_id = ? AND expires_at <= ?
+`
+	createRollbackLeaseSQL = `
+INSERT INTO rollback_leases (lease_id, run_id, tenant_id, target_seq, expires_at, created_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT (run_id) DO NOTHING
+RETURNING lease_id, run_id, tenant_id, target_seq, expires_at, created_at
+`
+	getActiveRollbackLeaseSQL = `
+SELECT lease_id, run_id, tenant_id, target_seq, expires_at, created_at
+FROM rollback_leases
+WHERE lease_id = ?
+  AND run_id = ?
+  AND tenant_id = ?
+  AND expires_at > ?
+`
+	extendRollbackLeaseSQL = `
+UPDATE rollback_leases
+SET expires_at = ?
+WHERE lease_id = ?
+  AND run_id = ?
+  AND tenant_id = ?
+  AND expires_at > ?
+RETURNING lease_id, run_id, tenant_id, target_seq, expires_at, created_at
+`
+	deleteRollbackLeaseSQL = `
+DELETE FROM rollback_leases
+WHERE lease_id = ?
+  AND run_id = ?
+  AND tenant_id = ?
+  AND expires_at > ?
+RETURNING lease_id, run_id, tenant_id, target_seq, expires_at, created_at
+`
+	hasActiveRollbackLeaseForRunSQL = `
+SELECT EXISTS (
+    SELECT 1
+    FROM rollback_leases
+    WHERE run_id = ? AND expires_at > ?
+) AS has_active_lease
 `
 )
 
@@ -403,6 +446,92 @@ func (q *journalQueries) PruneExpiredActionSnapshots(ctx context.Context, arg jo
 	return affected, nil
 }
 
+func (q *journalQueries) DeleteExpiredRollbackLeasesForRun(ctx context.Context, arg journalsqlc.DeleteExpiredRollbackLeasesForRunParams) (int64, error) {
+	if !arg.RunID.Valid || !arg.ExpiresAt.Valid {
+		return 0, nil
+	}
+
+	res, err := q.db.ExecContext(ctx, deleteExpiredRollbackLeasesForRunSQL, uuidArg(arg.RunID), formatTime(arg.ExpiresAt.Time))
+	if err != nil {
+		return 0, mapError(err)
+	}
+
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, mapError(err)
+	}
+
+	return affected, nil
+}
+
+func (q *journalQueries) CreateRollbackLease(ctx context.Context, arg journalsqlc.CreateRollbackLeaseParams) (journalsqlc.RollbackLease, error) {
+	row := q.db.QueryRowContext(
+		ctx,
+		createRollbackLeaseSQL,
+		uuidArg(arg.LeaseID),
+		uuidArg(arg.RunID),
+		uuidArg(arg.TenantID),
+		nullInt64Arg(arg.TargetSeq),
+		formatTime(arg.ExpiresAt.Time),
+		formatTime(time.Now().UTC()),
+	)
+
+	return scanRollbackLease(row)
+}
+
+func (q *journalQueries) GetActiveRollbackLease(ctx context.Context, arg journalsqlc.GetActiveRollbackLeaseParams) (journalsqlc.RollbackLease, error) {
+	row := q.db.QueryRowContext(
+		ctx,
+		getActiveRollbackLeaseSQL,
+		uuidArg(arg.LeaseID),
+		uuidArg(arg.RunID),
+		uuidArg(arg.TenantID),
+		formatTime(arg.ExpiresAt.Time),
+	)
+
+	return scanRollbackLease(row)
+}
+
+func (q *journalQueries) ExtendRollbackLease(ctx context.Context, arg journalsqlc.ExtendRollbackLeaseParams) (journalsqlc.RollbackLease, error) {
+	row := q.db.QueryRowContext(
+		ctx,
+		extendRollbackLeaseSQL,
+		formatTime(arg.NewExpiresAt.Time),
+		uuidArg(arg.LeaseID),
+		uuidArg(arg.RunID),
+		uuidArg(arg.TenantID),
+		formatTime(arg.Now.Time),
+	)
+
+	return scanRollbackLease(row)
+}
+
+func (q *journalQueries) DeleteRollbackLease(ctx context.Context, arg journalsqlc.DeleteRollbackLeaseParams) (journalsqlc.RollbackLease, error) {
+	row := q.db.QueryRowContext(
+		ctx,
+		deleteRollbackLeaseSQL,
+		uuidArg(arg.LeaseID),
+		uuidArg(arg.RunID),
+		uuidArg(arg.TenantID),
+		formatTime(arg.ExpiresAt.Time),
+	)
+
+	return scanRollbackLease(row)
+}
+
+func (q *journalQueries) HasActiveRollbackLeaseForRun(ctx context.Context, arg journalsqlc.HasActiveRollbackLeaseForRunParams) (bool, error) {
+	if !arg.RunID.Valid || !arg.ExpiresAt.Valid {
+		return false, nil
+	}
+
+	var exists int64
+	if err := q.db.QueryRowContext(ctx, hasActiveRollbackLeaseForRunSQL, uuidArg(arg.RunID), formatTime(arg.ExpiresAt.Time)).Scan(&exists); err != nil {
+		return false, mapError(err)
+	}
+
+	return exists != 0, nil
+}
+
 func (q *journalQueries) queryActions(ctx context.Context, query string, args ...any) ([]journalsqlc.Action, error) {
 	rows, err := q.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -610,4 +739,69 @@ func scanAction(s rowScanner) (journalsqlc.Action, error) {
 		RolledBackAt:      rolledBackTS,
 		SnapshotsPrunedAt: snapshotsPrunedTS,
 	}, nil
+}
+
+func scanRollbackLease(s rowScanner) (journalsqlc.RollbackLease, error) {
+	var (
+		leaseID   string
+		runID     string
+		tenantID  string
+		targetSeq sql.NullInt64
+		expiresAt string
+		createdAt string
+	)
+
+	if err := s.Scan(&leaseID, &runID, &tenantID, &targetSeq, &expiresAt, &createdAt); err != nil {
+		return journalsqlc.RollbackLease{}, mapError(err)
+	}
+
+	lid, err := parseUUID(leaseID)
+	if err != nil {
+		return journalsqlc.RollbackLease{}, err
+	}
+
+	rid, err := parseUUID(runID)
+	if err != nil {
+		return journalsqlc.RollbackLease{}, err
+	}
+
+	tid, err := parseUUID(tenantID)
+	if err != nil {
+		return journalsqlc.RollbackLease{}, err
+	}
+
+	expTS, err := parseTime(expiresAt)
+	if err != nil {
+		return journalsqlc.RollbackLease{}, err
+	}
+
+	createdTS, err := parseTime(createdAt)
+	if err != nil {
+		return journalsqlc.RollbackLease{}, err
+	}
+
+	return journalsqlc.RollbackLease{
+		LeaseID:   lid,
+		RunID:     rid,
+		TenantID:  tid,
+		TargetSeq: scanNullInt64(targetSeq),
+		ExpiresAt: expTS,
+		CreatedAt: createdTS,
+	}, nil
+}
+
+func nullInt64Arg(n null.Int64) any {
+	if !n.Valid {
+		return nil
+	}
+
+	return n.Int64
+}
+
+func scanNullInt64(ni sql.NullInt64) null.Int64 {
+	if !ni.Valid {
+		return null.Int64{}
+	}
+
+	return null.Int64From(ni.Int64)
 }

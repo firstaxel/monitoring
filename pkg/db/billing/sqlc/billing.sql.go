@@ -562,8 +562,18 @@ SET stripe_customer_id = COALESCE(EXCLUDED.stripe_customer_id, subscriptions.str
     stripe_subscription_id = COALESCE(EXCLUDED.stripe_subscription_id, subscriptions.stripe_subscription_id),
     plan_id = EXCLUDED.plan_id,
     status = EXCLUDED.status,
-    current_period_start = COALESCE(EXCLUDED.current_period_start, subscriptions.current_period_start),
-    current_period_end = COALESCE(EXCLUDED.current_period_end, subscriptions.current_period_end),
+    current_period_start = CASE
+        WHEN EXCLUDED.stripe_subscription_id IS NULL
+            OR EXCLUDED.stripe_subscription_id IS NOT DISTINCT FROM subscriptions.stripe_subscription_id
+            THEN COALESCE(EXCLUDED.current_period_start, subscriptions.current_period_start)
+        ELSE EXCLUDED.current_period_start
+    END,
+    current_period_end = CASE
+        WHEN EXCLUDED.stripe_subscription_id IS NULL
+            OR EXCLUDED.stripe_subscription_id IS NOT DISTINCT FROM subscriptions.stripe_subscription_id
+            THEN COALESCE(EXCLUDED.current_period_end, subscriptions.current_period_end)
+        ELSE EXCLUDED.current_period_end
+    END,
     cancel_at_period_end = EXCLUDED.cancel_at_period_end,
     updated_at = NOW()
 RETURNING

@@ -135,10 +135,8 @@ func run() error {
 		svcOpts = append(svcOpts, service.WithBillingWebhookSecret(webhookSecret))
 	}
 
-	if meterEvent := strings.TrimSpace(cfg.StripeMeterEventName); meterEvent != "" && meterEvent != billing.MetricActionsIntercepted {
-		slog.WarnContext(ctx, "ignoring STRIPE_METER_EVENT_NAME because BillingService emits bucket metric names",
-			slog.String("configured_meter_event_name", meterEvent),
-		)
+	if meterEvent := strings.TrimSpace(cfg.StripeMeterEventName); meterEvent != "" {
+		svcOpts = append(svcOpts, service.WithStripeMeterEventName(meterEvent))
 	}
 
 	billingSvc := service.NewBillingService(billingDB, svcOpts...)
@@ -183,6 +181,11 @@ func run() error {
 			billingv1connect.BillingServiceCheckAddMemberProcedure,
 			billingv1connect.BillingServiceGetRetentionDaysProcedure,
 		),
+		middleware.WithInternalProcedureCallers(map[string][]string{
+			billingv1connect.BillingServiceCheckStartRunProcedure:    {"journal"},
+			billingv1connect.BillingServiceCheckAddMemberProcedure:   {"auth"},
+			billingv1connect.BillingServiceGetRetentionDaysProcedure: {"worker", "journal"},
+		}),
 	)
 
 	billingHandler := handler.NewBillingHandler(billingSvc, handler.WithQuotaEnforcer(quotaEnforcer))

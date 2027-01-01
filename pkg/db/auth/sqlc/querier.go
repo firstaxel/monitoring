@@ -54,7 +54,7 @@ type Querier interface {
 	MarkUserEmailVerified(ctx context.Context, id pgtype.UUID) (User, error)
 	RevokeAPIKey(ctx context.Context, arg RevokeAPIKeyParams) (ApiKey, error)
 	RevokeSession(ctx context.Context, id pgtype.UUID) (int64, error)
-	RevokeSessionByRefreshTokenHash(ctx context.Context, refreshTokenHash string) (int64, error)
+	RevokeSessionByRefreshTokenHash(ctx context.Context, arg RevokeSessionByRefreshTokenHashParams) (int64, error)
 	RotateSessionRefreshToken(ctx context.Context, arg RotateSessionRefreshTokenParams) (Session, error)
 	TouchAPIKeyLastUsed(ctx context.Context, id pgtype.UUID) error
 	UpdateMembershipRole(ctx context.Context, arg UpdateMembershipRoleParams) (Membership, error)
