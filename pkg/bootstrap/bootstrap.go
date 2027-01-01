@@ -48,6 +48,7 @@ type Config struct {
 	AllowServerLocalAdapters bool          `env:"ALLOW_SERVER_LOCAL_ADAPTERS,default=false"`
 	JWTSigningKey            string        `env:"JWT_SIGNING_KEY"`
 	EncryptionKey            string        `env:"ENCRYPTION_KEY"`
+	AppPublicURL             string        `env:"APP_PUBLIC_URL,default=http://localhost:3000"`
 	GitHubClientID           string        `env:"GITHUB_CLIENT_ID"`
 	GitHubClientSecret       string        `env:"GITHUB_CLIENT_SECRET"`
 	GoogleClientID           string        `env:"GOOGLE_CLIENT_ID"`

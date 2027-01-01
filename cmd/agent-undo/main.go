@@ -23,12 +23,15 @@ import (
 
 	"connectrpc.com/connect"
 
+	authv1 "github.com/firstaxel/monitoring/gen/auth/v1"
+	"github.com/firstaxel/monitoring/gen/auth/v1/authv1connect"
 	ingestv1 "github.com/firstaxel/monitoring/gen/ingest/v1"
 	"github.com/firstaxel/monitoring/gen/ingest/v1/ingestv1connect"
 	journalv1 "github.com/firstaxel/monitoring/gen/journal/v1"
 	"github.com/firstaxel/monitoring/gen/journal/v1/journalv1connect"
 	"github.com/firstaxel/monitoring/pkg/adapter"
 	"github.com/firstaxel/monitoring/pkg/bootstrap"
+	"github.com/firstaxel/monitoring/pkg/cliconfig"
 	policydb "github.com/firstaxel/monitoring/pkg/db/policy"
 	"github.com/firstaxel/monitoring/pkg/db/sqlite"
 	"github.com/firstaxel/monitoring/pkg/env"
@@ -40,12 +43,47 @@ import (
 )
 
 const (
-	defaultCLIRunsLimit     = 20
-	maxSummaryRunes         = 140
-	defaultInitPolicyPath   = "./policy.json"
-	defaultRemoteRPCTimeout = 30 * time.Second
-	remoteCleanupTimeout    = 5 * time.Second
+	defaultCLIRunsLimit       = 20
+	maxSummaryRunes           = 140
+	defaultInitPolicyPath     = "./policy.json"
+	defaultRemoteRPCTimeout   = 30 * time.Second
+	remoteCleanupTimeout      = 5 * time.Second
+	defaultDevicePollInterval = 5 * time.Second
+	minDevicePollInterval     = time.Second
+	defaultDevicePollTTL      = 10 * time.Minute
+	maxDeviceClientNameRunes  = 128
 )
+
+type backendMode string
+
+const (
+	backendRemote   backendMode = "remote"
+	backendPostgres backendMode = "postgres"
+	backendSQLite   backendMode = "sqlite"
+)
+
+type backendSource string
+
+const (
+	backendSourceLocalFlag backendSource = "flag (--local)"
+	backendSourceDBFlag    backendSource = "flag (--db)"
+	backendSourceFlag      backendSource = "flag (--server)"
+	backendSourceEnv       backendSource = "env (AGENT_UNDO_SERVER_URL)"
+	backendSourceConfig    backendSource = "config"
+	backendSourcePostgres  backendSource = "env (DATABASE_URL)"
+	backendSourceDefault   backendSource = "default"
+)
+
+type resolvedBackend struct {
+	mode       backendMode
+	source     backendSource
+	serverURL  string
+	apiKey     string
+	keyPrefix  string
+	orgID      string
+	sqlitePath string
+	configPath string
+}
 
 // Build metadata injected at release time via GoReleaser ldflags.
 var (
@@ -80,12 +118,15 @@ func programName() string {
 func printUsage(w io.Writer, prog string) {
 	_, _ = fmt.Fprintf(w, `Usage:
   %s init [--policy <path>]
-  %s proxy --target "<cmd> <args>" [--dry-run] [--policy <path>] [--client <name>] [--db <path>] [--server <url>] [--api-key <key>]
-  %s runs [--limit N] [--offset N] [--tenant <uuid>] [--db <path>] [--server <url>] [--api-key <key>]
-  %s inspect <run_id> [--tenant <uuid>] [--db <path>] [--server <url>] [--api-key <key>]
-  %s rollback <run_id> [--to-seq N] [--tenant <uuid>] [--policy <path>] [--db <path>] [--server <url>] [--api-key <key>]
+  %s login [--server <url>] [--api-key <key>] [--name <label>]
+  %s logout
+  %s whoami [--local] [--db <path>] [--server <url>] [--api-key <key>] [--tenant <uuid>]
+  %s proxy --target "<cmd> <args>" [--dry-run] [--policy <path>] [--client <name>] [--local] [--db <path>] [--server <url>] [--api-key <key>]
+  %s runs [--limit N] [--offset N] [--tenant <uuid>] [--local] [--db <path>] [--server <url>] [--api-key <key>]
+  %s inspect <run_id> [--tenant <uuid>] [--local] [--db <path>] [--server <url>] [--api-key <key>]
+  %s rollback <run_id> [--to-seq N] [--tenant <uuid>] [--policy <path>] [--local] [--db <path>] [--server <url>] [--api-key <key>]
   %s version
-`, prog, prog, prog, prog, prog, prog)
+`, prog, prog, prog, prog, prog, prog, prog, prog, prog)
 }
 
 // run dispatches the requested CLI subcommand with signal-aware cancellation.
@@ -110,7 +151,9 @@ func run(prog string, args []string) error {
 		return nil
 	case "init":
 		return runInit(subArgs)
-	case "proxy", "runs", "inspect", "rollback":
+	case "logout":
+		return runLogout(subArgs)
+	case "login", "whoami", "proxy", "runs", "inspect", "rollback":
 	default:
 		printUsage(os.Stderr, prog)
 
@@ -132,6 +175,10 @@ func run(prog string, args []string) error {
 	bootstrap.LogBuildInfo(ctx)
 
 	switch subcmd {
+	case "login":
+		return runLogin(ctx, config, subArgs)
+	case "whoami":
+		return runWhoami(config, subArgs)
 	case "proxy":
 		return runProxy(ctx, config, subArgs)
 	case "runs":
@@ -380,6 +427,316 @@ func printMCPConfigSnippets(w io.Writer, policyPath string) error {
 	return nil
 }
 
+func runLogin(ctx context.Context, config *bootstrap.Config, args []string) error {
+	fs := flag.NewFlagSet("login", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+
+	var (
+		serverFlag string
+		apiKeyFlag string
+		nameFlag   string
+	)
+
+	fs.StringVar(&serverFlag, "server", "", "remote gateway base URL (overrides AGENT_UNDO_SERVER_URL)")
+	fs.StringVar(&apiKeyFlag, "api-key", "", "authenticate directly with a scoped au_live_... API key")
+	fs.StringVar(&nameFlag, "name", "", "display label for this CLI session in device-code login")
+
+	reordered := reorderFlagsFirst(args, map[string]bool{
+		"server":  true,
+		"api-key": true,
+		"name":    true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+
+	if fs.NArg() > 0 {
+		return fmt.Errorf("login takes no positional arguments, got %q", strings.Join(fs.Args(), " "))
+	}
+
+	cfgPath, err := cliconfig.Path()
+	if err != nil {
+		return err
+	}
+
+	savedCfg, hasSaved, err := cliconfig.LoadFrom(cfgPath)
+	if err != nil {
+		slog.WarnContext(ctx, "could not load existing cli credentials", slog.Any("error", err))
+	}
+
+	rawServer := strings.TrimSpace(serverFlag)
+	if rawServer == "" {
+		rawServer = strings.TrimSpace(config.AgentUndoServerURL)
+	}
+	if rawServer == "" && hasSaved {
+		rawServer = savedCfg.ServerURL
+	}
+	if rawServer == "" {
+		return errors.New("login requires --server <url> (or AGENT_UNDO_SERVER_URL)")
+	}
+
+	serverURL, err := validateServerURL(rawServer)
+	if err != nil {
+		return err
+	}
+
+	if flagWasSet(fs, "api-key") || strings.TrimSpace(apiKeyFlag) != "" {
+		apiKey := strings.TrimSpace(apiKeyFlag)
+		if !isValidAPIKeyFormat(apiKey) {
+			return errors.New("invalid --api-key format (expected au_live_... token with no whitespace)")
+		}
+
+		if err := verifyRemoteAPIKey(ctx, serverURL, apiKey); err != nil {
+			return err
+		}
+
+		keyPrefix := cliconfig.DeriveKeyPrefix(apiKey)
+		if err := cliconfig.SaveTo(cfgPath, cliconfig.Config{
+			ServerURL: serverURL,
+			APIKey:    apiKey,
+			KeyPrefix: keyPrefix,
+		}); err != nil {
+			return err
+		}
+
+		_, _ = fmt.Fprintf(os.Stdout, "Logged in to %s\nKey:    %s\nConfig: %s\n",
+			serverURL,
+			cliconfig.MaskKey(keyPrefix, apiKey),
+			cfgPath,
+		)
+
+		return nil
+	}
+
+	clientName := strings.TrimSpace(nameFlag)
+	if clientName == "" {
+		clientName = defaultCLIClientName()
+	}
+
+	authClient := authv1connect.NewAuthServiceClient(remoteHTTPClient(), serverURL)
+	startResp, err := authClient.StartDeviceAuth(ctx, connect.NewRequest(&authv1.StartDeviceAuthRequest{
+		ClientName: optionalNonEmptyString(clientName),
+	}))
+	if err != nil {
+		return fmt.Errorf("start device authorization: %w", err)
+	}
+
+	deviceCode := strings.TrimSpace(startResp.Msg.GetDeviceCode())
+	userCode := strings.TrimSpace(startResp.Msg.GetUserCode())
+	verifyURL := strings.TrimSpace(startResp.Msg.GetVerificationUriComplete())
+	if verifyURL == "" {
+		verifyURL = strings.TrimSpace(startResp.Msg.GetVerificationUri())
+	}
+	if deviceCode == "" || userCode == "" || verifyURL == "" {
+		return errors.New("server returned incomplete device authorization response")
+	}
+
+	interval := time.Duration(startResp.Msg.GetIntervalSeconds()) * time.Second
+	if interval <= 0 {
+		interval = defaultDevicePollInterval
+	}
+	if interval < minDevicePollInterval {
+		interval = minDevicePollInterval
+	}
+
+	expiresIn := time.Duration(startResp.Msg.GetExpiresInSeconds()) * time.Second
+	if expiresIn <= 0 {
+		expiresIn = defaultDevicePollTTL
+	}
+	deadline := time.Now().Add(expiresIn)
+
+	_, _ = fmt.Fprintf(os.Stderr, "\nOpen this URL in your browser to authorize this CLI:\n  %s\n\nUser code: %s\nWaiting for approval...\n",
+		verifyURL,
+		userCode,
+	)
+
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("login canceled: %w", context.Cause(ctx))
+		case <-timer.C:
+		}
+
+		if time.Now().After(deadline) {
+			return errors.New("device authorization expired; please run login again")
+		}
+
+		pollResp, pollErr := authClient.PollDeviceAuth(ctx, connect.NewRequest(&authv1.PollDeviceAuthRequest{
+			DeviceCode: deviceCode,
+		}))
+		if pollErr != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("login canceled: %w", context.Cause(ctx))
+			}
+
+			code := connect.CodeOf(pollErr)
+			if code == connect.CodeUnavailable || code == connect.CodeDeadlineExceeded || code == connect.CodeResourceExhausted {
+				slog.WarnContext(ctx, "transient error polling device authorization; retrying",
+					slog.String("connect_code", code.String()),
+				)
+				timer.Reset(interval)
+				continue
+			}
+
+			return fmt.Errorf("poll device authorization: %w", pollErr)
+		}
+
+		switch strings.ToUpper(strings.TrimSpace(pollResp.Msg.GetStatus())) {
+		case service.DeviceAuthStatusPending:
+			if time.Now().After(deadline) {
+				return errors.New("device authorization expired; please run login again")
+			}
+			timer.Reset(interval)
+
+		case service.DeviceAuthStatusDenied:
+			return errors.New("device authorization was denied")
+
+		case service.DeviceAuthStatusExpired, service.DeviceAuthStatusConsumed:
+			return errors.New("device authorization expired; please run login again")
+
+		case service.DeviceAuthStatusApproved:
+			apiKey := strings.TrimSpace(pollResp.Msg.GetApiKey())
+			if apiKey == "" {
+				return errors.New("server approved login without returning an api key")
+			}
+
+			orgID := strings.TrimSpace(pollResp.Msg.GetOrgId())
+			keyPrefix := strings.TrimSpace(pollResp.Msg.GetKeyPrefix())
+			if keyPrefix == "" {
+				keyPrefix = cliconfig.DeriveKeyPrefix(apiKey)
+			}
+
+			if err := cliconfig.SaveTo(cfgPath, cliconfig.Config{
+				ServerURL: serverURL,
+				OrgID:     orgID,
+				APIKey:    apiKey,
+				KeyPrefix: keyPrefix,
+			}); err != nil {
+				return err
+			}
+
+			_, _ = fmt.Fprintf(os.Stdout, "Logged in to %s\n", serverURL)
+			if orgID != "" {
+				_, _ = fmt.Fprintf(os.Stdout, "Org ID: %s\n", orgID)
+			}
+			_, _ = fmt.Fprintf(os.Stdout, "Key:    %s\nConfig: %s\n",
+				cliconfig.MaskKey(keyPrefix, apiKey),
+				cfgPath,
+			)
+
+			return nil
+
+		default:
+			return fmt.Errorf("unexpected device authorization status %q", pollResp.Msg.GetStatus())
+		}
+	}
+}
+
+func runLogout(args []string) error {
+	fs := flag.NewFlagSet("logout", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("logout takes no positional arguments, got %q", strings.Join(fs.Args(), " "))
+	}
+
+	cfgPath, err := cliconfig.Path()
+	if err != nil {
+		return err
+	}
+
+	removed, err := cliconfig.DeleteFile(cfgPath)
+	if err != nil {
+		return err
+	}
+
+	if removed {
+		_, _ = fmt.Fprintf(os.Stdout, "Logged out (removed %s).\n", cfgPath)
+	} else {
+		_, _ = fmt.Fprintf(os.Stdout, "Not logged in (no credentials found at %s).\n", cfgPath)
+	}
+
+	return nil
+}
+
+func runWhoami(config *bootstrap.Config, args []string) error {
+	fs := flag.NewFlagSet("whoami", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+
+	var (
+		localFlag  bool
+		dbPath     string
+		serverFlag string
+		apiKeyFlag string
+		tenantID   string
+	)
+
+	fs.BoolVar(&localFlag, "local", false, "force local SQLite mode")
+	fs.StringVar(&dbPath, "db", "", "path to local SQLite database file (overrides AGENT_UNDO_DB_PATH)")
+	fs.StringVar(&serverFlag, "server", "", "remote monitoring server base URL (overrides AGENT_UNDO_SERVER_URL)")
+	fs.StringVar(&apiKeyFlag, "api-key", "", "API key for remote monitoring server (overrides AGENT_UNDO_API_KEY)")
+	fs.StringVar(&tenantID, "tenant", "", "tenant/organization UUID")
+
+	reordered := reorderFlagsFirst(args, map[string]bool{
+		"db":      true,
+		"server":  true,
+		"api-key": true,
+		"tenant":  true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("whoami takes no positional arguments, got %q", strings.Join(fs.Args(), " "))
+	}
+
+	resolved, err := resolveBackend(localFlag, dbPath, serverFlag, apiKeyFlag, tenantID, config, false)
+	if err != nil {
+		return err
+	}
+
+	_, _ = fmt.Fprintf(os.Stdout, "Mode:     %s\n", resolved.mode)
+	_, _ = fmt.Fprintf(os.Stdout, "Source:   %s\n", resolved.source)
+
+	switch resolved.mode {
+	case backendRemote:
+		_, _ = fmt.Fprintf(os.Stdout, "Server:   %s\n", resolved.serverURL)
+		if resolved.orgID != "" {
+			_, _ = fmt.Fprintf(os.Stdout, "Org ID:   %s\n", resolved.orgID)
+		}
+		_, _ = fmt.Fprintf(os.Stdout, "API Key:  %s\n", cliconfig.MaskKey(resolved.keyPrefix, resolved.apiKey))
+		if resolved.configPath != "" {
+			_, _ = fmt.Fprintf(os.Stdout, "Config:   %s\n", resolved.configPath)
+		}
+	case backendPostgres:
+		dsn := strings.TrimSpace(config.JournalDBURL)
+		if dsn == "" {
+			dsn = strings.TrimSpace(config.DatabaseURL)
+		}
+		_, _ = fmt.Fprintf(os.Stdout, "Database: %s\n", redactDatabaseURL(dsn))
+		if effectiveTenant := resolveLocalTenantID(tenantID, config.DefaultTenantID); effectiveTenant != "" {
+			_, _ = fmt.Fprintf(os.Stdout, "Tenant:   %s\n", effectiveTenant)
+		}
+	case backendSQLite:
+		sqlitePath, pathErr := resolveSQLitePath(resolved.sqlitePath, config.AgentUndoDBPath)
+		if pathErr != nil {
+			return pathErr
+		}
+		_, _ = fmt.Fprintf(os.Stdout, "Database: %s\n", sqlitePath)
+		if effectiveTenant := resolveLocalTenantID(tenantID, config.DefaultTenantID); effectiveTenant != "" {
+			_, _ = fmt.Fprintf(os.Stdout, "Tenant:   %s\n", effectiveTenant)
+		}
+	}
+
+	return nil
+}
+
 func runProxy(ctx context.Context, config *bootstrap.Config, args []string) error {
 	fs := flag.NewFlagSet("proxy", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -389,6 +746,7 @@ func runProxy(ctx context.Context, config *bootstrap.Config, args []string) erro
 		dryRun     bool
 		policyPath string
 		clientName string
+		localFlag  bool
 		dbPath     string
 		serverFlag string
 		apiKeyFlag string
@@ -398,6 +756,7 @@ func runProxy(ctx context.Context, config *bootstrap.Config, args []string) erro
 	fs.BoolVar(&dryRun, "dry-run", false, "intercept and snapshot reversible tool calls without forwarding them")
 	fs.StringVar(&policyPath, "policy", "", "path to JSON policy configuration file (overrides POLICY_FILE)")
 	fs.StringVar(&clientName, "client", "", "override MCP client name recorded on the run")
+	fs.BoolVar(&localFlag, "local", false, "force local SQLite mode even when logged in or Postgres env vars are set")
 	fs.StringVar(&dbPath, "db", "", "path to local SQLite database file (overrides AGENT_UNDO_DB_PATH)")
 	fs.StringVar(&serverFlag, "server", "", "remote monitoring server base URL (overrides AGENT_UNDO_SERVER_URL)")
 	fs.StringVar(&apiKeyFlag, "api-key", "", "API key for remote monitoring server (overrides AGENT_UNDO_API_KEY)")
@@ -408,13 +767,13 @@ func runProxy(ctx context.Context, config *bootstrap.Config, args []string) erro
 
 	policyFlagSet := flagWasSet(fs, "policy")
 
-	serverURL, apiKey, useServer, err := resolveServerConfig(serverFlag, apiKeyFlag, config)
+	resolved, err := resolveBackend(localFlag, dbPath, serverFlag, apiKeyFlag, "", config, true)
 	if err != nil {
 		return err
 	}
 
-	if useServer && policyFlagSet {
-		return errors.New("cannot combine --server (or AGENT_UNDO_SERVER_URL) with --policy")
+	if resolved.mode == backendRemote && policyFlagSet {
+		return remotePolicyConflictError(resolved.source)
 	}
 
 	targetCmd := strings.TrimSpace(target)
@@ -436,16 +795,17 @@ func runProxy(ctx context.Context, config *bootstrap.Config, args []string) erro
 		tenantID    string
 	)
 
-	if useServer {
+	if resolved.mode == backendRemote {
 		localAdapters, closeAdapters, adapterErr := bootstrap.NewAdapterRegistry(ctx, policy.Config{}, config.TargetDatabaseURL)
 		if adapterErr != nil {
 			return adapterErr
 		}
 		defer closeAdapters()
 
-		interceptor = mcp.NewRemoteInterceptor(serverURL, apiKey, remoteHTTPClient(), localAdapters)
+		interceptor = mcp.NewRemoteInterceptor(resolved.serverURL, resolved.apiKey, remoteHTTPClient(), localAdapters)
+		tenantID = resolved.orgID
 	} else {
-		policyRepo, journalRepo, closeDBs, openErr := openProxyBackends(ctx, config, dbPath)
+		policyRepo, journalRepo, closeDBs, openErr := openProxyBackends(ctx, config, resolved)
 		if openErr != nil {
 			return openErr
 		}
@@ -504,6 +864,7 @@ func runListRuns(ctx context.Context, config *bootstrap.Config, args []string) e
 		limit      int
 		offset     int
 		tenantID   string
+		localFlag  bool
 		dbPath     string
 		serverFlag string
 		apiKeyFlag string
@@ -512,6 +873,7 @@ func runListRuns(ctx context.Context, config *bootstrap.Config, args []string) e
 	fs.IntVar(&limit, "limit", defaultCLIRunsLimit, "maximum number of runs to display")
 	fs.IntVar(&offset, "offset", 0, "pagination offset")
 	fs.StringVar(&tenantID, "tenant", "", "tenant UUID (defaults to DEFAULT_TENANT_ID in local/direct-db mode)")
+	fs.BoolVar(&localFlag, "local", false, "force local SQLite mode even when logged in or Postgres env vars are set")
 	fs.StringVar(&dbPath, "db", "", "path to local SQLite database file (overrides AGENT_UNDO_DB_PATH)")
 	fs.StringVar(&serverFlag, "server", "", "remote monitoring server base URL (overrides AGENT_UNDO_SERVER_URL)")
 	fs.StringVar(&apiKeyFlag, "api-key", "", "API key for remote monitoring server (overrides AGENT_UNDO_API_KEY)")
@@ -543,20 +905,20 @@ func runListRuns(ctx context.Context, config *bootstrap.Config, args []string) e
 		return err
 	}
 
-	serverURL, apiKey, useServer, err := resolveServerConfig(serverFlag, apiKeyFlag, config)
+	resolved, err := resolveBackend(localFlag, dbPath, serverFlag, apiKeyFlag, tenantID, config, false)
 	if err != nil {
 		return err
 	}
 
 	var runs []service.Run
-	if useServer {
-		runClient := newRunServiceClient(serverURL, apiKey)
+	if resolved.mode == backendRemote {
+		runClient := newRunServiceClient(resolved.serverURL, resolved.apiKey)
 		rpcReq := connect.NewRequest(&journalv1.ListRunsRequest{
-			TenantId: optionalNonEmptyString(tenantID),
+			TenantId: optionalNonEmptyString(resolved.orgID),
 			Limit:    limit32,
 			Offset:   offset32,
 		})
-		setOrgHeader(rpcReq.Header(), tenantID)
+		setOrgHeader(rpcReq.Header(), resolved.orgID)
 
 		resp, listErr := runClient.ListRuns(ctx, rpcReq)
 		if listErr != nil {
@@ -570,7 +932,7 @@ func runListRuns(ctx context.Context, config *bootstrap.Config, args []string) e
 	} else {
 		effectiveTenant := resolveLocalTenantID(tenantID, config.DefaultTenantID)
 
-		journalRepo, closeDB, openErr := openJournalBackend(ctx, config, dbPath)
+		journalRepo, closeDB, openErr := openJournalBackend(ctx, config, resolved)
 		if openErr != nil {
 			return openErr
 		}
@@ -593,12 +955,14 @@ func runInspect(ctx context.Context, prog string, config *bootstrap.Config, args
 
 	var (
 		tenantID   string
+		localFlag  bool
 		dbPath     string
 		serverFlag string
 		apiKeyFlag string
 	)
 
 	fs.StringVar(&tenantID, "tenant", "", "tenant UUID (defaults to DEFAULT_TENANT_ID in local/direct-db mode)")
+	fs.BoolVar(&localFlag, "local", false, "force local SQLite mode even when logged in or Postgres env vars are set")
 	fs.StringVar(&dbPath, "db", "", "path to local SQLite database file (overrides AGENT_UNDO_DB_PATH)")
 	fs.StringVar(&serverFlag, "server", "", "remote monitoring server base URL (overrides AGENT_UNDO_SERVER_URL)")
 	fs.StringVar(&apiKeyFlag, "api-key", "", "API key for remote monitoring server (overrides AGENT_UNDO_API_KEY)")
@@ -615,12 +979,12 @@ func runInspect(ctx context.Context, prog string, config *bootstrap.Config, args
 	}
 
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: %s inspect <run_id> [--tenant <uuid>] [--db <path>] [--server <url>] [--api-key <key>]", prog)
+		return fmt.Errorf("usage: %s inspect <run_id> [--tenant <uuid>] [--local] [--db <path>] [--server <url>] [--api-key <key>]", prog)
 	}
 
 	runID := strings.TrimSpace(fs.Arg(0))
 
-	serverURL, apiKey, useServer, err := resolveServerConfig(serverFlag, apiKeyFlag, config)
+	resolved, err := resolveBackend(localFlag, dbPath, serverFlag, apiKeyFlag, tenantID, config, false)
 	if err != nil {
 		return err
 	}
@@ -630,14 +994,14 @@ func runInspect(ctx context.Context, prog string, config *bootstrap.Config, args
 		actions []service.Action
 	)
 
-	if useServer {
-		runClient := newRunServiceClient(serverURL, apiKey)
+	if resolved.mode == backendRemote {
+		runClient := newRunServiceClient(resolved.serverURL, resolved.apiKey)
 
 		getReq := connect.NewRequest(&journalv1.GetRunRequest{
-			TenantId: optionalNonEmptyString(tenantID),
+			TenantId: optionalNonEmptyString(resolved.orgID),
 			RunId:    runID,
 		})
-		setOrgHeader(getReq.Header(), tenantID)
+		setOrgHeader(getReq.Header(), resolved.orgID)
 
 		getResp, getErr := runClient.GetRun(ctx, getReq)
 		if getErr != nil {
@@ -646,10 +1010,10 @@ func runInspect(ctx context.Context, prog string, config *bootstrap.Config, args
 		run = runFromProto(getResp.Msg.GetRun())
 
 		listReq := connect.NewRequest(&journalv1.ListActionsRequest{
-			TenantId: optionalNonEmptyString(tenantID),
+			TenantId: optionalNonEmptyString(resolved.orgID),
 			RunId:    runID,
 		})
-		setOrgHeader(listReq.Header(), tenantID)
+		setOrgHeader(listReq.Header(), resolved.orgID)
 
 		listResp, listErr := runClient.ListActions(ctx, listReq)
 		if listErr != nil {
@@ -663,7 +1027,7 @@ func runInspect(ctx context.Context, prog string, config *bootstrap.Config, args
 	} else {
 		effectiveTenant := resolveLocalTenantID(tenantID, config.DefaultTenantID)
 
-		journalRepo, closeDB, openErr := openJournalBackend(ctx, config, dbPath)
+		journalRepo, closeDB, openErr := openJournalBackend(ctx, config, resolved)
 		if openErr != nil {
 			return openErr
 		}
@@ -693,6 +1057,7 @@ func runRollback(ctx context.Context, prog string, config *bootstrap.Config, arg
 		toSeq      int
 		tenantID   string
 		policyPath string
+		localFlag  bool
 		dbPath     string
 		serverFlag string
 		apiKeyFlag string
@@ -701,6 +1066,7 @@ func runRollback(ctx context.Context, prog string, config *bootstrap.Config, arg
 	fs.IntVar(&toSeq, "to-seq", 0, "roll back actions strictly after this sequence number")
 	fs.StringVar(&tenantID, "tenant", "", "tenant UUID (defaults to DEFAULT_TENANT_ID in local/direct-db mode)")
 	fs.StringVar(&policyPath, "policy", "", "path to JSON policy configuration file (overrides POLICY_FILE)")
+	fs.BoolVar(&localFlag, "local", false, "force local SQLite mode even when logged in or Postgres env vars are set")
 	fs.StringVar(&dbPath, "db", "", "path to local SQLite database file (overrides AGENT_UNDO_DB_PATH)")
 	fs.StringVar(&serverFlag, "server", "", "remote monitoring server base URL (overrides AGENT_UNDO_SERVER_URL)")
 	fs.StringVar(&apiKeyFlag, "api-key", "", "API key for remote monitoring server (overrides AGENT_UNDO_API_KEY)")
@@ -719,19 +1085,19 @@ func runRollback(ctx context.Context, prog string, config *bootstrap.Config, arg
 	}
 
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: %s rollback <run_id> [--to-seq N] [--tenant <uuid>] [--policy <path>] [--db <path>] [--server <url>] [--api-key <key>]", prog)
+		return fmt.Errorf("usage: %s rollback <run_id> [--to-seq N] [--tenant <uuid>] [--policy <path>] [--local] [--db <path>] [--server <url>] [--api-key <key>]", prog)
 	}
 
 	policyFlagSet := flagWasSet(fs, "policy")
 	toSeqSet := flagWasSet(fs, "to-seq")
 
-	serverURL, apiKey, useServer, err := resolveServerConfig(serverFlag, apiKeyFlag, config)
+	resolved, err := resolveBackend(localFlag, dbPath, serverFlag, apiKeyFlag, tenantID, config, false)
 	if err != nil {
 		return err
 	}
 
-	if useServer && policyFlagSet {
-		return errors.New("cannot combine --server (or AGENT_UNDO_SERVER_URL) with --policy")
+	if resolved.mode == backendRemote && policyFlagSet {
+		return remotePolicyConflictError(resolved.source)
 	}
 
 	var toSeq32 int32
@@ -745,8 +1111,8 @@ func runRollback(ctx context.Context, prog string, config *bootstrap.Config, arg
 
 	runID := strings.TrimSpace(fs.Arg(0))
 
-	if useServer {
-		result, remoteErr := runRemoteRollback(ctx, serverURL, apiKey, tenantID, runID, toSeqSet, toSeq32, config.TargetDatabaseURL)
+	if resolved.mode == backendRemote {
+		result, remoteErr := runRemoteRollback(ctx, resolved.serverURL, resolved.apiKey, resolved.orgID, runID, toSeqSet, toSeq32, config.TargetDatabaseURL)
 		if remoteErr != nil {
 			return fmt.Errorf("rollback run: %w", remoteErr)
 		}
@@ -762,8 +1128,8 @@ func runRollback(ctx context.Context, prog string, config *bootstrap.Config, arg
 		closeBackend func()
 	)
 
-	if shouldUseSQLite(dbPath, hasPostgresJournalConfig(config)) {
-		store, closeStore, openErr := openSQLiteStore(ctx, config, dbPath)
+	if resolved.mode == backendSQLite {
+		store, closeStore, openErr := openSQLiteStore(ctx, config, resolved.sqlitePath)
 		if openErr != nil {
 			return openErr
 		}
@@ -1168,31 +1534,252 @@ func printRollbackResult(w io.Writer, result service.RollbackResult) error {
 	return nil
 }
 
-func resolveServerConfig(serverFlag, apiKeyFlag string, config *bootstrap.Config) (serverURL, apiKey string, useServer bool, err error) {
-	serverURL = strings.TrimSpace(serverFlag)
-	if serverURL == "" {
-		serverURL = strings.TrimSpace(config.AgentUndoServerURL)
+// resolveBackend enforces the exact CLI storage resolution order:
+// 1. --local -> local SQLite
+// 2. CLI flags (--server / --api-key)
+// 3. Env vars (AGENT_UNDO_SERVER_URL / AGENT_UNDO_API_KEY)
+// 4. Saved config (~/.config/agent-undo/config.json)
+// 5. Direct Postgres (JOURNAL_DATABASE_URL / DATABASE_URL, plus POLICY_DATABASE_URL for proxy)
+// 6. Default local SQLite (~/.local/share/agent-undo/undo.db)
+func resolveBackend(
+	localFlag bool,
+	dbFlag string,
+	serverFlag string,
+	apiKeyFlag string,
+	tenantFlag string,
+	config *bootstrap.Config,
+	includePolicyDB bool,
+) (resolvedBackend, error) {
+	trimmedDB := strings.TrimSpace(dbFlag)
+	trimmedServerFlag := strings.TrimSpace(serverFlag)
+	trimmedAPIKeyFlag := strings.TrimSpace(apiKeyFlag)
+	trimmedTenantFlag := strings.TrimSpace(tenantFlag)
+
+	if localFlag {
+		if trimmedServerFlag != "" || trimmedAPIKeyFlag != "" {
+			return resolvedBackend{}, errors.New("cannot combine --local with --server or --api-key")
+		}
+
+		return resolvedBackend{
+			mode:       backendSQLite,
+			source:     backendSourceLocalFlag,
+			sqlitePath: trimmedDB,
+		}, nil
 	}
 
-	apiKey = strings.TrimSpace(apiKeyFlag)
-	if apiKey == "" {
-		apiKey = strings.TrimSpace(config.AgentUndoAPIKey)
+	if trimmedDB != "" && (trimmedServerFlag != "" || trimmedAPIKeyFlag != "") {
+		return resolvedBackend{}, errors.New("cannot combine --db with --server or --api-key")
 	}
 
-	if serverURL == "" {
-		return "", "", false, nil
+	if trimmedDB != "" {
+		return resolvedBackend{
+			mode:       backendSQLite,
+			source:     backendSourceDBFlag,
+			sqlitePath: trimmedDB,
+		}, nil
 	}
 
-	parsed, parseErr := url.Parse(serverURL)
-	if parseErr != nil {
-		return "", "", false, fmt.Errorf("invalid --server url %q: %w", serverURL, parseErr)
+	cfgPath, cfgPathErr := cliconfig.Path()
+	var (
+		savedCfg cliconfig.Config
+		hasSaved bool
+	)
+	if cfgPathErr == nil {
+		loaded, ok, loadErr := cliconfig.LoadFrom(cfgPath)
+		if loadErr != nil {
+			if trimmedServerFlag == "" && strings.TrimSpace(config.AgentUndoServerURL) == "" {
+				return resolvedBackend{}, loadErr
+			}
+		} else {
+			savedCfg = loaded
+			hasSaved = ok
+		}
+	}
+
+	envServer := strings.TrimSpace(config.AgentUndoServerURL)
+	envAPIKey := strings.TrimSpace(config.AgentUndoAPIKey)
+
+	if trimmedServerFlag != "" {
+		serverURL, err := validateServerURL(trimmedServerFlag)
+		if err != nil {
+			return resolvedBackend{}, err
+		}
+
+		res := resolvedBackend{
+			mode:      backendRemote,
+			source:    backendSourceFlag,
+			serverURL: serverURL,
+			apiKey:    trimmedAPIKeyFlag,
+			orgID:     trimmedTenantFlag,
+		}
+		if res.apiKey == "" {
+			res.apiKey = envAPIKey
+		}
+		if hasSaved && savedCfg.ServerURL == serverURL {
+			if res.apiKey == "" {
+				res.apiKey = savedCfg.APIKey
+				res.keyPrefix = savedCfg.KeyPrefix
+				res.configPath = cfgPath
+			}
+			if res.orgID == "" {
+				res.orgID = savedCfg.OrgID
+			}
+		}
+		if res.keyPrefix == "" {
+			res.keyPrefix = cliconfig.DeriveKeyPrefix(res.apiKey)
+		}
+
+		return res, nil
+	}
+
+	if envServer != "" {
+		serverURL, err := validateServerURL(envServer)
+		if err != nil {
+			return resolvedBackend{}, err
+		}
+
+		res := resolvedBackend{
+			mode:      backendRemote,
+			source:    backendSourceEnv,
+			serverURL: serverURL,
+			apiKey:    trimmedAPIKeyFlag,
+			orgID:     trimmedTenantFlag,
+		}
+		if res.apiKey == "" {
+			res.apiKey = envAPIKey
+		}
+		if hasSaved && savedCfg.ServerURL == serverURL {
+			if res.apiKey == "" {
+				res.apiKey = savedCfg.APIKey
+				res.keyPrefix = savedCfg.KeyPrefix
+				res.configPath = cfgPath
+			}
+			if res.orgID == "" {
+				res.orgID = savedCfg.OrgID
+			}
+		}
+		if res.keyPrefix == "" {
+			res.keyPrefix = cliconfig.DeriveKeyPrefix(res.apiKey)
+		}
+
+		return res, nil
+	}
+
+	if hasSaved && savedCfg.ServerURL != "" {
+		serverURL, err := validateServerURL(savedCfg.ServerURL)
+		if err != nil {
+			return resolvedBackend{}, err
+		}
+
+		apiKey := trimmedAPIKeyFlag
+		if apiKey == "" {
+			apiKey = envAPIKey
+		}
+		keyPrefix := ""
+		if apiKey == "" {
+			apiKey = savedCfg.APIKey
+			keyPrefix = savedCfg.KeyPrefix
+		} else {
+			keyPrefix = cliconfig.DeriveKeyPrefix(apiKey)
+		}
+
+		orgID := trimmedTenantFlag
+		if orgID == "" {
+			orgID = savedCfg.OrgID
+		}
+
+		return resolvedBackend{
+			mode:       backendRemote,
+			source:     backendSourceConfig,
+			serverURL:  serverURL,
+			apiKey:     apiKey,
+			keyPrefix:  keyPrefix,
+			orgID:      orgID,
+			configPath: cfgPath,
+		}, nil
+	}
+
+	hasPG := hasPostgresJournalConfig(config)
+	if includePolicyDB {
+		hasPG = hasPostgresProxyConfig(config)
+	}
+	if hasPG {
+		return resolvedBackend{
+			mode:   backendPostgres,
+			source: backendSourcePostgres,
+		}, nil
+	}
+
+	return resolvedBackend{
+		mode:   backendSQLite,
+		source: backendSourceDefault,
+	}, nil
+}
+
+func validateServerURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid --server url %q: %w", raw, err)
 	}
 
 	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return "", "", false, fmt.Errorf("invalid --server url %q: must include http/https scheme and host", serverURL)
+		return "", fmt.Errorf("invalid --server url %q: must include http/https scheme and host", raw)
 	}
 
-	return strings.TrimRight(serverURL, "/"), apiKey, true, nil
+	return strings.TrimRight(trimmed, "/"), nil
+}
+
+func remotePolicyConflictError(source backendSource) error {
+	if source == backendSourceConfig {
+		return errors.New("cannot combine remote server (from saved config) with --policy; pass --local to run locally or remove --policy")
+	}
+
+	return errors.New("cannot combine --server (or AGENT_UNDO_SERVER_URL) with --policy")
+}
+
+func isValidAPIKeyFormat(apiKey string) bool {
+	return strings.HasPrefix(apiKey, service.APIKeyPrefixLive) &&
+		len(apiKey) > len(service.APIKeyPrefixLive) &&
+		!strings.ContainsAny(apiKey, " \t\r\n")
+}
+
+func verifyRemoteAPIKey(ctx context.Context, serverURL, apiKey string) error {
+	clientOpts := connectClientOptions(apiKey)
+	httpClient := remoteHTTPClient()
+
+	ingestClient := ingestv1connect.NewIngestServiceClient(httpClient, serverURL, clientOpts...)
+	_, err := ingestClient.GetEffectivePolicy(ctx, connect.NewRequest(&ingestv1.GetEffectivePolicyRequest{}))
+	if err == nil {
+		return nil
+	}
+
+	if connect.CodeOf(err) == connect.CodePermissionDenied {
+		runClient := journalv1connect.NewRunServiceClient(httpClient, serverURL, clientOpts...)
+		if _, listErr := runClient.ListAdapters(ctx, connect.NewRequest(&journalv1.ListAdaptersRequest{})); listErr == nil {
+			return nil
+		}
+	}
+
+	return fmt.Errorf("verify api key against %s: %w", serverURL, err)
+}
+
+func defaultCLIClientName() string {
+	host, err := os.Hostname()
+	if err != nil || strings.TrimSpace(host) == "" {
+		return "agent-undo-cli"
+	}
+
+	return truncateText("agent-undo-cli ("+strings.TrimSpace(host)+")", maxDeviceClientNameRunes)
+}
+
+func redactDatabaseURL(raw string) string {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "(configured)"
+	}
+
+	return parsed.Redacted()
 }
 
 func resolveLocalTenantID(tenantFlag, defaultTenantID string) string {
@@ -1433,13 +2020,9 @@ func hasPostgresProxyConfig(config *bootstrap.Config) bool {
 	return hasPostgresJournalConfig(config) || strings.TrimSpace(config.PolicyDBURL) != ""
 }
 
-func shouldUseSQLite(dbFlag string, postgresConfigured bool) bool {
-	return strings.TrimSpace(dbFlag) != "" || !postgresConfigured
-}
-
-func openProxyBackends(ctx context.Context, config *bootstrap.Config, dbFlag string) (service.PolicyRepository, service.JournalRepository, func(), error) {
-	if shouldUseSQLite(dbFlag, hasPostgresProxyConfig(config)) {
-		store, closeStore, err := openSQLiteStore(ctx, config, dbFlag)
+func openProxyBackends(ctx context.Context, config *bootstrap.Config, resolved resolvedBackend) (service.PolicyRepository, service.JournalRepository, func(), error) {
+	if resolved.mode == backendSQLite {
+		store, closeStore, err := openSQLiteStore(ctx, config, resolved.sqlitePath)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -1458,9 +2041,9 @@ func openProxyBackends(ctx context.Context, config *bootstrap.Config, dbFlag str
 	}, nil
 }
 
-func openJournalBackend(ctx context.Context, config *bootstrap.Config, dbFlag string) (service.JournalRepository, func(), error) {
-	if shouldUseSQLite(dbFlag, hasPostgresJournalConfig(config)) {
-		store, closeStore, err := openSQLiteStore(ctx, config, dbFlag)
+func openJournalBackend(ctx context.Context, config *bootstrap.Config, resolved resolvedBackend) (service.JournalRepository, func(), error) {
+	if resolved.mode == backendSQLite {
+		store, closeStore, err := openSQLiteStore(ctx, config, resolved.sqlitePath)
 		if err != nil {
 			return nil, nil, err
 		}
