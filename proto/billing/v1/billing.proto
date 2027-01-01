@@ -1,0 +1,107 @@
+syntax = "proto3";
+
+package billing.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// Plan describes a billing tier, its limits, and enabled feature flags.
+message Plan {
+  string id = 1;
+  string name = 2;
+  optional string stripe_price_id = 3;
+  // 0 or negative means unlimited.
+  int64 monthly_action_limit = 4;
+  int32 retention_days = 5;
+  // 0 or negative means unlimited.
+  int32 max_members = 6;
+  bool allow_approvals = 7;
+  bool allow_sso = 8;
+  google.protobuf.Timestamp created_at = 9;
+}
+
+// Subscription represents an organization's active or default billing plan.
+message Subscription {
+  string org_id = 1;
+  optional string stripe_customer_id = 2;
+  optional string stripe_subscription_id = 3;
+  string plan_id = 4;
+  string status = 5;
+  google.protobuf.Timestamp current_period_start = 6;
+  google.protobuf.Timestamp current_period_end = 7;
+  bool cancel_at_period_end = 8;
+  google.protobuf.Timestamp updated_at = 9;
+  Plan plan = 10;
+}
+
+// UsageMetric summarizes recorded consumption for one metric in a period.
+message UsageMetric {
+  string metric = 1;
+  int64 count = 2;
+  // 0 or negative means unlimited.
+  int64 limit = 3;
+}
+
+message GetSubscriptionRequest {
+  optional string org_id = 1;
+}
+
+message GetSubscriptionResponse {
+  Subscription subscription = 1;
+}
+
+message ListPlansRequest {
+  optional string org_id = 1;
+}
+
+message ListPlansResponse {
+  repeated Plan plans = 1;
+}
+
+message GetUsageRequest {
+  optional string org_id = 1;
+  google.protobuf.Timestamp period_start = 2;
+  google.protobuf.Timestamp period_end = 3;
+}
+
+message GetUsageResponse {
+  string org_id = 1;
+  google.protobuf.Timestamp period_start = 2;
+  google.protobuf.Timestamp period_end = 3;
+  repeated UsageMetric metrics = 4;
+  int64 actions_intercepted = 5;
+  int64 action_limit = 6;
+  int64 snapshot_bytes = 7;
+}
+
+message CreateCheckoutSessionRequest {
+  optional string org_id = 1;
+  string plan_id = 2;
+  string success_url = 3;
+  string cancel_url = 4;
+  optional string customer_email = 5;
+}
+
+message CreateCheckoutSessionResponse {
+  string session_id = 1;
+  string url = 2;
+}
+
+message CreateBillingPortalSessionRequest {
+  optional string org_id = 1;
+  string return_url = 2;
+}
+
+message CreateBillingPortalSessionResponse {
+  string session_id = 1;
+  string url = 2;
+}
+
+// BillingService manages organization plans, subscriptions, metered usage,
+// and self-serve Stripe Checkout and Billing Portal sessions.
+service BillingService {
+  rpc GetSubscription(GetSubscriptionRequest) returns (GetSubscriptionResponse);
+  rpc ListPlans(ListPlansRequest) returns (ListPlansResponse);
+  rpc GetUsage(GetUsageRequest) returns (GetUsageResponse);
+  rpc CreateCheckoutSession(CreateCheckoutSessionRequest) returns (CreateCheckoutSessionResponse);
+  rpc CreateBillingPortalSession(CreateBillingPortalSessionRequest) returns (CreateBillingPortalSessionResponse);
+}
