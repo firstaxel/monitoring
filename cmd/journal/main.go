@@ -110,6 +110,10 @@ func (c *remotePolicyClient) Resolve(ctx context.Context, orgID, name string) (s
 		Name:  name,
 	}))
 	if err != nil {
+		if connectErr, ok := errors.AsType[*connect.Error](err); ok && connectErr.Code() == connect.CodeNotFound {
+			return "", fmt.Errorf("resolve remote connector secret: %w", apperr.ErrNotFound)
+		}
+
 		return "", fmt.Errorf("resolve remote connector secret: %w", err)
 	}
 
