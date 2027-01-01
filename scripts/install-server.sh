@@ -234,12 +234,38 @@ gen_secret() {
   printf '%s' "$val"
 }
 
+validate_env_value() {
+  name="$1"
+  val="$2"
+  case "$val" in
+    *"
+"*|*"$(printf '\r')"*)
+      err "${name} must not contain newline characters"
+      ;;
+  esac
+  case "$val" in
+    *"'"*)
+      case "$val" in
+        *'"'*|*'$'*|*'`'*|*'\'*)
+          err "${name} cannot combine single quotes with double quotes, $, backticks, or backslashes"
+          ;;
+      esac
+      ;;
+  esac
+}
+
 quote_env() {
   val="$1"
   case "$val" in
-    *"'"*|*" "*|*"#"*|*"$"*)
-      escaped="$(printf '%s' "$val" | sed "s/'/'\\\\''/g")"
-      printf "'%s'" "$escaped"
+    *"'"*)
+      # Values with single quotes (and no ", $, `, \) use double quotes so
+      # both Docker Compose and pkg/env preserve them identically.
+      printf '"%s"' "$val"
+      ;;
+    *' '*|*'	'*|*'#'*|*'$'*|*'"'*|*'`'*|*'\'*)
+      # Single quotes prevent interpolation in Docker Compose and are stripped
+      # verbatim by pkg/env.unquote.
+      printf "'%s'" "$val"
       ;;
     *)
       printf '%s' "$val"
@@ -247,15 +273,19 @@ quote_env() {
   esac
 }
 
+has_tty() {
+  [ "$NON_INTERACTIVE" -eq 0 ] && (: </dev/tty >/dev/tty) 2>/dev/null
+}
+
 find_local_repo() {
-  if [ -f "./compose.yaml" ] && [ -f "./scripts/init-dbs.sql" ]; then
+  if [ -f "./compose.yaml" ] && [ -f "./scripts/init-dbs.sql" ] && [ -f "./Dockerfile" ]; then
     pwd
     return 0
   fi
   case "$0" in
     */*)
       script_dir="$(CDPATH='' cd "$(dirname "$0")" 2>/dev/null && pwd || true)"
-      if [ -n "$script_dir" ] && [ -f "${script_dir}/../compose.yaml" ] && [ -f "${script_dir}/init-dbs.sql" ]; then
+      if [ -n "$script_dir" ] && [ -f "${script_dir}/../compose.yaml" ] && [ -f "${script_dir}/init-dbs.sql" ] && [ -f "${script_dir}/../Dockerfile" ]; then
         CDPATH='' cd "${script_dir}/.." && pwd
         return 0
       fi
@@ -374,7 +404,7 @@ if [ -f "$ENV_FILE" ] && [ "$FORCE" -eq 0 ]; then
   info "Keeping existing ${ENV_FILE} (pass --force to regenerate)."
 else
   if [ -z "$ADMIN_EMAIL" ]; then
-    if [ "$NON_INTERACTIVE" -eq 0 ] && [ -r /dev/tty ]; then
+    if has_tty; then
       printf 'Bootstrap admin email [admin@agent-undo.local]: ' >/dev/tty
       IFS= read -r input_email </dev/tty || input_email=""
       ADMIN_EMAIL="${input_email:-admin@agent-undo.local}"
@@ -384,17 +414,37 @@ else
   fi
 
   if [ -z "$ADMIN_PASSWORD" ]; then
-    if [ "$NON_INTERACTIVE" -eq 0 ] && [ -r /dev/tty ]; then
+    if has_tty; then
       printf 'Bootstrap admin password (leave blank to generate random): ' >/dev/tty
+      stty_orig="$(stty -g </dev/tty 2>/dev/null || true)"
+      restore_tty() {
+        if [ -n "$stty_orig" ]; then
+          stty "$stty_orig" </dev/tty 2>/dev/null || stty echo </dev/tty 2>/dev/null || true
+        else
+          stty echo </dev/tty 2>/dev/null || true
+        fi
+      }
+      trap 'restore_tty' EXIT
+      trap 'restore_tty; printf "\n" >/dev/tty 2>/dev/null || true; trap - EXIT INT TERM; exit 130' INT
+      trap 'restore_tty; printf "\n" >/dev/tty 2>/dev/null || true; trap - EXIT INT TERM; exit 143' TERM
       stty -echo </dev/tty 2>/dev/null || true
       IFS= read -r input_pass </dev/tty || input_pass=""
-      stty echo </dev/tty 2>/dev/null || true
+      restore_tty
+      trap - EXIT INT TERM
       printf '\n' >/dev/tty
       ADMIN_PASSWORD="$input_pass"
     fi
     if [ -z "$ADMIN_PASSWORD" ]; then
       ADMIN_PASSWORD="$(gen_secret)"
     fi
+  fi
+
+  validate_env_value "APP_PUBLIC_URL" "$PUBLIC_URL"
+  validate_env_value "CORS_ALLOWED_ORIGINS" "$CORS_ORIGINS"
+  validate_env_value "BOOTSTRAP_ADMIN_EMAIL" "$ADMIN_EMAIL"
+  validate_env_value "BOOTSTRAP_ADMIN_PASSWORD" "$ADMIN_PASSWORD"
+  if [ -n "$IMAGE" ]; then
+    validate_env_value "AGENT_UNDO_IMAGE" "$IMAGE"
   fi
 
   POSTGRES_PASSWORD="$(gen_secret)"

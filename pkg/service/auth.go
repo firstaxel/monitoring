@@ -2037,6 +2037,10 @@ func (s *AuthService) RevokeAPIKey(ctx context.Context, req RevokeAPIKeyRequest)
 // StartDeviceAuth creates a pending 10-minute CLI device authorization record
 // storing only the SHA-256 hash of device_code.
 func (s *AuthService) StartDeviceAuth(ctx context.Context, clientName string) (StartDeviceAuthResult, error) {
+	if len(s.encryptionKey) != secretbox.KeySize {
+		return StartDeviceAuthResult{}, apperr.New(http.StatusServiceUnavailable, "device-code login is unavailable: encryption key is not configured", nil)
+	}
+
 	effectiveClient := strings.TrimSpace(clientName)
 	if effectiveClient == "" {
 		effectiveClient = defaultDeviceAuthClientName
