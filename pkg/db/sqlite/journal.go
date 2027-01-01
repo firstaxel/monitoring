@@ -174,7 +174,10 @@ type JournalRepo struct {
 var _ service.JournalRepository = (*JournalRepo)(nil)
 
 // InTx runs fn inside an immediate SQLite transaction using a
-// transaction-scoped journalsqlc.Querier.
+// transaction-scoped journalsqlc.Querier. Because the store uses a single
+// pooled connection (MaxOpenConns(1)), callbacks must only invoke methods on
+// the passed transaction-scoped Querier (not outer store methods or
+// TryAdvisoryLock).
 func (r *JournalRepo) InTx(ctx context.Context, fn func(journalsqlc.Querier) error) error {
 	if r == nil || r.store == nil {
 		return errors.New("sqlite: journal repository store is nil")

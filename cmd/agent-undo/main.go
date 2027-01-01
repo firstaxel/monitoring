@@ -232,7 +232,11 @@ func starterPolicyJSON() ([]byte, error) {
 }
 
 func writePolicyIfAbsent(targetPath string, content []byte) (bool, error) {
-	if _, err := os.Stat(targetPath); err == nil {
+	if info, err := os.Stat(targetPath); err == nil {
+		if info.IsDir() {
+			return false, fmt.Errorf("policy path %q is a directory", targetPath)
+		}
+
 		return false, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, fmt.Errorf("check policy file %q: %w", targetPath, err)
@@ -273,6 +277,8 @@ func printMCPConfigSnippets(w io.Writer, policyPath string) error {
 		resolvedPolicyPath = abs
 	}
 
+	workspaceDir := filepath.Dir(resolvedPolicyPath)
+
 	type mcpServerEntry struct {
 		Command string   `json:"command"`
 		Args    []string `json:"args"`
@@ -283,28 +289,32 @@ func printMCPConfigSnippets(w io.Writer, policyPath string) error {
 	}
 
 	clients := []struct {
-		label      string
-		configHint string
-		clientName string
-		policyArg  string
+		label        string
+		configHint   string
+		clientName   string
+		policyArg    string
+		workspaceArg string
 	}{
 		{
-			label:      "Claude Code",
-			configHint: ".mcp.json (project root)",
-			clientName: "claude-code",
-			policyArg:  policyPath,
+			label:        "Claude Code",
+			configHint:   ".mcp.json (project root)",
+			clientName:   "claude-code",
+			policyArg:    policyPath,
+			workspaceArg: ".",
 		},
 		{
-			label:      "Claude Desktop",
-			configHint: "claude_desktop_config.json",
-			clientName: "claude-desktop",
-			policyArg:  resolvedPolicyPath,
+			label:        "Claude Desktop",
+			configHint:   "claude_desktop_config.json",
+			clientName:   "claude-desktop",
+			policyArg:    resolvedPolicyPath,
+			workspaceArg: workspaceDir,
 		},
 		{
-			label:      "Cursor",
-			configHint: ".cursor/mcp.json",
-			clientName: "cursor",
-			policyArg:  resolvedPolicyPath,
+			label:        "Cursor",
+			configHint:   ".cursor/mcp.json",
+			clientName:   "cursor",
+			policyArg:    resolvedPolicyPath,
+			workspaceArg: workspaceDir,
 		},
 	}
 
@@ -318,7 +328,7 @@ func printMCPConfigSnippets(w io.Writer, policyPath string) error {
 						"--client", c.clientName,
 						"--policy", c.policyArg,
 						"--",
-						"npx", "-y", "@modelcontextprotocol/server-filesystem", ".",
+						"npx", "-y", "@modelcontextprotocol/server-filesystem", c.workspaceArg,
 					},
 				},
 			},
@@ -335,6 +345,13 @@ func printMCPConfigSnippets(w io.Writer, policyPath string) error {
 
 		_, _ = fmt.Fprintf(w, "%s (%s):\n%s\n", c.label, c.configHint, encoded)
 	}
+
+	_, _ = fmt.Fprintf(
+		w,
+		"\nNote: GUI MCP clients (Claude Desktop, Cursor) do not inherit a project working directory.\nReplace \".\" in %s (filesystem.allowed_roots) with your absolute workspace directory (e.g. %q).\n",
+		resolvedPolicyPath,
+		workspaceDir,
+	)
 
 	return nil
 }

@@ -122,7 +122,7 @@ func autoMigrate(ctx context.Context, config *bootstrap.Config) error {
 	for _, target := range targets {
 		url, err := target.urlFn()
 		if err != nil {
-			return err
+			return fmt.Errorf("resolve %s database url: %w", target.name, err)
 		}
 
 		if err := migrate.UpPostgres(ctx, url, target.migrations, "migrations"); err != nil {

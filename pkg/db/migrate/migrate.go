@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/lock"
 )
 
 // UpPostgres runs all pending up migrations from migrations (scoped to dir when
@@ -31,7 +32,12 @@ func UpPostgres(ctx context.Context, dsn string, migrations fs.FS, dir string) e
 	db := stdlib.OpenDB(*cfg)
 	defer func() { _ = db.Close() }()
 
-	return up(ctx, goose.DialectPostgres, db, migrations, dir)
+	locker, err := lock.NewPostgresSessionLocker()
+	if err != nil {
+		return fmt.Errorf("create postgres migration locker: %w", err)
+	}
+
+	return up(ctx, goose.DialectPostgres, db, migrations, dir, goose.WithSessionLocker(locker))
 }
 
 // UpSQLite runs all pending up migrations from migrations (scoped to dir when
@@ -44,7 +50,7 @@ func UpSQLite(ctx context.Context, db *sql.DB, migrations fs.FS, dir string) err
 	return up(ctx, goose.DialectSQLite3, db, migrations, dir)
 }
 
-func up(ctx context.Context, dialect goose.Dialect, db *sql.DB, migrations fs.FS, dir string) error {
+func up(ctx context.Context, dialect goose.Dialect, db *sql.DB, migrations fs.FS, dir string, opts ...goose.ProviderOption) error {
 	if migrations == nil {
 		return errors.New("migrate: migrations filesystem must not be nil")
 	}
@@ -59,7 +65,11 @@ func up(ctx context.Context, dialect goose.Dialect, db *sql.DB, migrations fs.FS
 		fsys = sub
 	}
 
-	provider, err := goose.NewProvider(dialect, db, fsys, goose.WithSlog(slog.Default()))
+	providerOpts := make([]goose.ProviderOption, 0, len(opts)+1)
+	providerOpts = append(providerOpts, goose.WithSlog(slog.Default()))
+	providerOpts = append(providerOpts, opts...)
+
+	provider, err := goose.NewProvider(dialect, db, fsys, providerOpts...)
 	if err != nil {
 		return fmt.Errorf("create %s migration provider: %w", dialect, err)
 	}

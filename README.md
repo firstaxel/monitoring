@@ -31,8 +31,8 @@ agent-undo proxy --policy ./policy.json -- npx -y @modelcontextprotocol/server-f
 All `tools/call` frames are classified in-flight:
 
 - `READ_ONLY` calls pass straight through.
-- `REVERSIBLE` calls are snapshotted before execution and journaled with an inverse plan.
-- `IRREVERSIBLE` calls are blocked before reaching the downstream server (or run with `--dry-run` to snapshot without forwarding).
+- `REVERSIBLE` calls are snapshotted before execution and journaled with an inverse plan (or run with `--dry-run` to snapshot without forwarding).
+- `IRREVERSIBLE` calls are blocked before reaching the downstream server.
 
 By default, runs and snapshots are stored locally in `~/.local/share/agent-undo/undo.db` (override with `--db <path>` or `AGENT_UNDO_DB_PATH`).
 
@@ -75,6 +75,8 @@ Run `agent-undo init` to print snippets customized to your policy path, or paste
 
 ### Claude Desktop (`claude_desktop_config.json`)
 
+Desktop apps do not inherit a project working directory. Replace `"."` in `policy.json`'s `filesystem.allowed_roots` with your absolute workspace directory (matching the path passed to `@modelcontextprotocol/server-filesystem`).
+
 ```json
 {
   "mcpServers": {
@@ -93,6 +95,8 @@ Run `agent-undo init` to print snippets customized to your policy path, or paste
 ```
 
 ### Cursor (`.cursor/mcp.json`)
+
+Desktop apps do not inherit a project working directory. Replace `"."` in `policy.json`'s `filesystem.allowed_roots` with your absolute workspace directory (matching the path passed to `@modelcontextprotocol/server-filesystem`).
 
 ```json
 {
