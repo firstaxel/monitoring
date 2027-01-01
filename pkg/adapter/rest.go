@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/firstaxel/monitoring/pkg/apperr"
 	"github.com/firstaxel/monitoring/pkg/policy"
 	"github.com/firstaxel/monitoring/pkg/retry"
 )
@@ -32,8 +33,10 @@ const (
 // REST is a connector adapter that snapshots HTTP/REST resources via GET and
 // rolls back mutating calls using configured route mappings.
 type REST struct {
-	routes []policy.RESTAdapterConfig
-	client *http.Client
+	routes         []policy.RESTAdapterConfig
+	client         *http.Client
+	secretResolver SecretResolver
+	disableEnvAuth bool
 }
 
 var (
@@ -112,15 +115,45 @@ func NewREST(routes []policy.RESTAdapterConfig, client *http.Client) *REST {
 	}
 }
 
-// WithRoutes returns a REST adapter sharing r's HTTP client (or a default
-// client when r is nil) with updated route mappings.
-func (r *REST) WithRoutes(routes []policy.RESTAdapterConfig) *REST {
-	var client *http.Client
-	if r != nil {
-		client = r.client
+func (r *REST) clone() *REST {
+	if r == nil {
+		return NewREST(nil, nil)
 	}
 
-	return NewREST(routes, client)
+	return &REST{
+		routes:         slices.Clone(r.routes),
+		client:         r.client,
+		secretResolver: r.secretResolver,
+		disableEnvAuth: r.disableEnvAuth,
+	}
+}
+
+// WithRoutes returns a REST adapter sharing r's HTTP client, secret resolver,
+// and env-auth setting (or defaults when r is nil) with updated route mappings.
+func (r *REST) WithRoutes(routes []policy.RESTAdapterConfig) *REST {
+	out := r.clone()
+	out.routes = slices.Clone(routes)
+
+	return out
+}
+
+// WithSecretResolver returns a REST adapter copy configured to resolve
+// per-organization connector credentials via resolver.
+func (r *REST) WithSecretResolver(resolver SecretResolver) *REST {
+	out := r.clone()
+	out.secretResolver = resolver
+
+	return out
+}
+
+// WithDisableEnvAuth returns a REST adapter copy controlling whether
+// os.Getenv(AuthEnv) lookups are forbidden. Enable this in multi-tenant server
+// mode so credentials are resolved exclusively through SecretResolver.
+func (r *REST) WithDisableEnvAuth(disabled bool) *REST {
+	out := r.clone()
+	out.disableEnvAuth = disabled
+
+	return out
 }
 
 // Name returns the adapter identifier.
@@ -167,7 +200,7 @@ func (r *REST) CaptureBeforeState(ctx context.Context, toolName string, args jso
 		return nil, err
 	}
 
-	authHeader, authValue, err := resolveRESTAuth(route.AuthHeader, route.AuthEnv)
+	authHeader, authValue, err := r.resolveRESTAuth(ctx, route.AuthHeader, route.AuthEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -221,7 +254,7 @@ func (r *REST) CaptureAfterState(ctx context.Context, toolName string, args json
 		return nil, err
 	}
 
-	authHeader, authValue, err := resolveRESTAuth(route.AuthHeader, route.AuthEnv)
+	authHeader, authValue, err := r.resolveRESTAuth(ctx, route.AuthHeader, route.AuthEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -368,9 +401,9 @@ func (r *REST) BuildInversePlan(toolName string, args json.RawMessage, beforeSta
 	}
 }
 
-// ExecuteRollback replays an inverse REST plan, resolving auth credentials from
-// the configured environment variable at execution time and retrying only
-// transient 429/5xx failures.
+// ExecuteRollback replays an inverse REST plan, resolving auth credentials via
+// SecretResolver (and process environment variables only when DisableEnvAuth is
+// false) at execution time and retrying only transient 429/5xx failures.
 func (r *REST) ExecuteRollback(ctx context.Context, inversePlan json.RawMessage) error {
 	if r == nil {
 		return errors.New("rest adapter: adapter is nil")
@@ -399,7 +432,7 @@ func (r *REST) ExecuteRollback(ctx context.Context, inversePlan json.RawMessage)
 		return fmt.Errorf("rest adapter: invalid rollback url %q", plan.URL)
 	}
 
-	authHeader, authValue, err := resolveRESTAuth(plan.AuthHeader, plan.AuthEnv)
+	authHeader, authValue, err := r.resolveRESTAuth(ctx, plan.AuthHeader, plan.AuthEnv)
 	if err != nil {
 		return err
 	}
@@ -582,10 +615,50 @@ func readLimitedBody(r io.Reader, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func resolveRESTAuth(headerName, envVar string) (string, string, error) {
+func (r *REST) resolveRESTAuth(ctx context.Context, headerName, envVar string) (string, string, error) {
 	envName := strings.TrimSpace(envVar)
 	if envName == "" {
 		return "", "", nil
+	}
+
+	header := strings.TrimSpace(headerName)
+	if header == "" {
+		header = defaultAuthHeader
+	}
+
+	orgID := strings.TrimSpace(OrgIDFromContext(ctx))
+
+	if r != nil && r.disableEnvAuth {
+		if r.secretResolver == nil {
+			return "", "", fmt.Errorf("rest adapter: secret resolver is required to resolve %q", envName)
+		}
+		if orgID == "" {
+			return "", "", fmt.Errorf("rest adapter: organization id is required to resolve %q", envName)
+		}
+
+		val, err := r.secretResolver.Resolve(ctx, orgID, envName)
+		if err != nil {
+			return "", "", fmt.Errorf("rest adapter: resolve connector secret %q: %w", envName, err)
+		}
+		if strings.TrimSpace(val) == "" {
+			return "", "", fmt.Errorf("rest adapter: resolved connector secret %q is empty", envName)
+		}
+
+		return header, val, nil
+	}
+
+	if r != nil && r.secretResolver != nil && orgID != "" {
+		val, err := r.secretResolver.Resolve(ctx, orgID, envName)
+		if err == nil {
+			if strings.TrimSpace(val) == "" {
+				return "", "", fmt.Errorf("rest adapter: resolved connector secret %q is empty", envName)
+			}
+
+			return header, val, nil
+		}
+		if !errors.Is(err, apperr.ErrNotFound) {
+			return "", "", fmt.Errorf("rest adapter: resolve connector secret %q: %w", envName, err)
+		}
 	}
 
 	val := os.Getenv(envName)
@@ -593,10 +666,6 @@ func resolveRESTAuth(headerName, envVar string) (string, string, error) {
 		return "", "", fmt.Errorf("rest adapter: required auth env %q is unset or empty", envName)
 	}
 
-	header := strings.TrimSpace(headerName)
-	if header == "" {
-		header = defaultAuthHeader
-	}
 	return header, val, nil
 }
 

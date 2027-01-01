@@ -38,6 +38,33 @@ type Toggleable interface {
 	Enabled() bool
 }
 
+// SecretResolver resolves per-organization connector credentials by name for
+// multi-tenant server-side adapters without reading process environment
+// variables.
+type SecretResolver interface {
+	Resolve(ctx context.Context, orgID, name string) (string, error)
+}
+
+type orgIDContextKey struct{}
+
+// WithOrgID returns a child context carrying orgID for multi-tenant adapter
+// operations such as REST SecretResolver lookups.
+func WithOrgID(ctx context.Context, orgID string) context.Context {
+	return context.WithValue(ctx, orgIDContextKey{}, orgID)
+}
+
+// OrgIDFromContext returns the organization ID stored in ctx by WithOrgID, or
+// an empty string when unset.
+func OrgIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+
+	orgID, _ := ctx.Value(orgIDContextKey{}).(string)
+
+	return orgID
+}
+
 // Info describes a registered connector adapter for status and dashboard views.
 type Info struct {
 	Name        string `json:"name"`

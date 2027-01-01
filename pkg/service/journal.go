@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/firstaxel/monitoring/pkg/adapter"
@@ -117,11 +118,12 @@ type RunEvent struct {
 // live WatchRun subscriptions, and journal queries backed exclusively by
 // journal_db.
 type JournalService struct {
-	repo       JournalRepository
-	policies   PolicyProvider
-	adapters   *adapter.Registry
-	notifier   runEventNotifier
-	instanceID string
+	repo                       JournalRepository
+	policies                   PolicyProvider
+	adapters                   *adapter.Registry
+	notifier                   runEventNotifier
+	instanceID                 string
+	disableServerLocalAdapters atomic.Bool
 
 	subMu          sync.RWMutex
 	subscribers    map[string]map[chan RunEvent]struct{}
@@ -130,8 +132,20 @@ type JournalService struct {
 	listenerReady  chan struct{}
 }
 
+// JournalOption configures optional behavior on JournalService.
+type JournalOption func(*JournalService)
+
+// WithDisableServerLocalAdapters prevents server-side rollbacks from executing
+// host-local filesystem inverse plans, recording those steps as
+// RollbackStepSkippedClientOnly instead.
+func WithDisableServerLocalAdapters(disabled bool) JournalOption {
+	return func(s *JournalService) {
+		s.disableServerLocalAdapters.Store(disabled)
+	}
+}
+
 // NewJournalService creates a JournalService backed by repo, policies, and adapters.
-func NewJournalService(repo JournalRepository, policies PolicyProvider, adapters *adapter.Registry) *JournalService {
+func NewJournalService(repo JournalRepository, policies PolicyProvider, adapters *adapter.Registry, opts ...JournalOption) *JournalService {
 	var notifier runEventNotifier
 	if n, ok := repo.(runEventNotifier); ok {
 		notifier = n
@@ -144,7 +158,7 @@ func NewJournalService(repo JournalRepository, policies PolicyProvider, adapters
 		instanceID = fmt.Sprintf("inst-%d", time.Now().UnixNano())
 	}
 
-	return &JournalService{
+	svc := &JournalService{
 		repo:        repo,
 		policies:    policies,
 		adapters:    adapters,
@@ -152,6 +166,20 @@ func NewJournalService(repo JournalRepository, policies PolicyProvider, adapters
 		instanceID:  instanceID,
 		subscribers: make(map[string]map[chan RunEvent]struct{}),
 	}
+
+	for _, opt := range opts {
+		if opt != nil {
+			opt(svc)
+		}
+	}
+
+	return svc
+}
+
+// SetAllowServerLocalAdapters controls whether server-side rollbacks may
+// execute host-local adapters such as filesystem.
+func (s *JournalService) SetAllowServerLocalAdapters(allow bool) {
+	s.disableServerLocalAdapters.Store(!allow)
 }
 
 // StartRun creates a new ACTIVE run in journal_db and publishes its creation event.

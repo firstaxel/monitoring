@@ -43,7 +43,10 @@ func (h *PolicyHandler) GetPolicy(
 	ctx context.Context,
 	req *connect.Request[policyv1.GetPolicyRequest],
 ) (*connect.Response[policyv1.GetPolicyResponse], error) {
-	tenantID := resolveTenantID(req.Msg.TenantId, h.defaultTenantID)
+	tenantID, err := resolveTenantID(ctx, req.Msg.TenantId, h.defaultTenantID)
+	if err != nil {
+		return nil, err
+	}
 
 	pol, err := h.svc.GetPolicy(ctx, tenantID)
 	if err != nil {
@@ -60,7 +63,10 @@ func (h *PolicyHandler) UpdatePolicy(
 	ctx context.Context,
 	req *connect.Request[policyv1.UpdatePolicyRequest],
 ) (*connect.Response[policyv1.UpdatePolicyResponse], error) {
-	tenantID := resolveTenantID(req.Msg.TenantId, h.defaultTenantID)
+	tenantID, err := resolveTenantID(ctx, req.Msg.TenantId, h.defaultTenantID)
+	if err != nil {
+		return nil, err
+	}
 
 	pol, err := h.svc.UpdatePolicy(ctx, service.UpdatePolicyRequest{
 		TenantID:   tenantID,
@@ -81,7 +87,10 @@ func (h *PolicyHandler) TestPolicy(
 	ctx context.Context,
 	req *connect.Request[policyv1.TestPolicyRequest],
 ) (*connect.Response[policyv1.TestPolicyResponse], error) {
-	tenantID := resolveTenantID(req.Msg.TenantId, h.defaultTenantID)
+	tenantID, err := resolveTenantID(ctx, req.Msg.TenantId, h.defaultTenantID)
+	if err != nil {
+		return nil, err
+	}
 
 	var draftConfig json.RawMessage
 	if req.Msg.ConfigJson != nil {
@@ -111,7 +120,10 @@ func (h *PolicyHandler) ListPolicyVersions(
 	ctx context.Context,
 	req *connect.Request[policyv1.ListPolicyVersionsRequest],
 ) (*connect.Response[policyv1.ListPolicyVersionsResponse], error) {
-	tenantID := resolveTenantID(req.Msg.TenantId, h.defaultTenantID)
+	tenantID, err := resolveTenantID(ctx, req.Msg.TenantId, h.defaultTenantID)
+	if err != nil {
+		return nil, err
+	}
 
 	versions, err := h.svc.ListPolicyVersions(ctx, tenantID, req.Msg.GetLimit())
 	if err != nil {

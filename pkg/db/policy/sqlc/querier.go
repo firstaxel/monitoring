@@ -11,9 +11,13 @@ import (
 )
 
 type Querier interface {
+	DeleteConnectorSecret(ctx context.Context, arg DeleteConnectorSecretParams) (int64, error)
+	GetConnectorSecret(ctx context.Context, arg GetConnectorSecretParams) (ConnectorSecret, error)
 	GetPolicy(ctx context.Context, tenantID pgtype.UUID) (Policy, error)
 	InsertPolicyVersion(ctx context.Context, arg InsertPolicyVersionParams) (PolicyVersion, error)
+	ListConnectorSecretNames(ctx context.Context, orgID pgtype.UUID) ([]string, error)
 	ListPolicyVersions(ctx context.Context, tenantID pgtype.UUID) ([]PolicyVersion, error)
+	UpsertConnectorSecret(ctx context.Context, arg UpsertConnectorSecretParams) (ConnectorSecret, error)
 	UpsertPolicy(ctx context.Context, arg UpsertPolicyParams) (Policy, error)
 }
 

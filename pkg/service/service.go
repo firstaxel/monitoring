@@ -38,9 +38,10 @@ const (
 
 // Rollback step status constants returned in RollbackStepResult.
 const (
-	RollbackStepRolledBack       = "ROLLED_BACK"
-	RollbackStepSkippedNoInverse = "SKIPPED_NO_INVERSE"
-	RollbackStepFailed           = "ROLLBACK_FAILED"
+	RollbackStepRolledBack        = "ROLLED_BACK"
+	RollbackStepSkippedNoInverse  = "SKIPPED_NO_INVERSE"
+	RollbackStepSkippedClientOnly = "SKIPPED_CLIENT_ONLY"
+	RollbackStepFailed            = "ROLLBACK_FAILED"
 )
 
 const persistCleanupTimeout = 5 * time.Second

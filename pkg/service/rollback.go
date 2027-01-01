@@ -14,6 +14,11 @@ import (
 	journalsqlc "github.com/firstaxel/monitoring/pkg/db/journal/sqlc"
 )
 
+const (
+	clientOnlyFilesystemAdapter = "filesystem"
+	skipClientOnlyMessage       = "skipped client-local filesystem action on server; roll back locally with agent-undo rollback --server"
+)
+
 // RollbackStepResult records the outcome of rolling back a single action.
 type RollbackStepResult struct {
 	ActionID     string
@@ -155,6 +160,20 @@ func (s *JournalService) rollback(ctx context.Context, tenantID, runID string, t
 			continue
 		}
 
+		if s.disableServerLocalAdapters.Load() && candidate.AdapterName == clientOnlyFilesystemAdapter {
+			result.SkippedCount++
+			result.Steps = append(result.Steps, RollbackStepResult{
+				ActionID:     actionID,
+				SeqNum:       candidate.SeqNum,
+				ToolName:     candidate.ToolName,
+				AdapterName:  candidate.AdapterName,
+				Status:       RollbackStepSkippedClientOnly,
+				ErrorMessage: new(skipClientOnlyMessage),
+			})
+
+			continue
+		}
+
 		var (
 			connAdapter adapter.ConnectorAdapter
 			ok          bool
@@ -168,7 +187,8 @@ func (s *JournalService) rollback(ctx context.Context, tenantID, runID string, t
 			return s.recordRollbackFailure(ctx, tid, rid, candidate, errMsg, result)
 		}
 
-		if execErr := connAdapter.ExecuteRollback(ctx, candidate.InversePlanJson); execErr != nil {
+		adapterCtx := adapter.WithOrgID(ctx, formatUUID(tid))
+		if execErr := connAdapter.ExecuteRollback(adapterCtx, candidate.InversePlanJson); execErr != nil {
 			return s.recordRollbackFailure(ctx, tid, rid, candidate, execErr.Error(), result)
 		}
 
