@@ -44,5 +44,6 @@ type UsageBucket struct {
 	PeriodStart      pgtype.Timestamptz `json:"periodStart"`
 	Metric           string             `json:"metric"`
 	Count            int64              `json:"count"`
+	SyncedCount      int64              `json:"syncedCount"`
 	SyncedToStripeAt pgtype.Timestamptz `json:"syncedToStripeAt"`
 }

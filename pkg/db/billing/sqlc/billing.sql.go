@@ -255,7 +255,7 @@ SET count = usage_buckets.count + EXCLUDED.count,
         WHEN EXCLUDED.count > 0 THEN NULL
         ELSE usage_buckets.synced_to_stripe_at
     END
-RETURNING org_id, period_start, metric, count, synced_to_stripe_at
+RETURNING org_id, period_start, metric, count, synced_count, synced_to_stripe_at
 `
 
 type IncrementUsageBucketParams struct {
@@ -278,6 +278,7 @@ func (q *Queries) IncrementUsageBucket(ctx context.Context, arg IncrementUsageBu
 		&i.PeriodStart,
 		&i.Metric,
 		&i.Count,
+		&i.SyncedCount,
 		&i.SyncedToStripeAt,
 	)
 	return i, err
@@ -334,11 +335,11 @@ SELECT
     u.period_start,
     u.metric,
     u.count,
+    u.synced_count,
     s.stripe_customer_id
 FROM usage_buckets u
 JOIN subscriptions s ON s.org_id = u.org_id
-WHERE u.synced_to_stripe_at IS NULL
-  AND u.count > 0
+WHERE u.count > u.synced_count
   AND u.period_start < $1::timestamptz
   AND s.stripe_customer_id IS NOT NULL
   AND s.stripe_customer_id <> ''
@@ -356,6 +357,7 @@ type ListUnsyncedUsageBucketsRow struct {
 	PeriodStart      pgtype.Timestamptz `json:"periodStart"`
 	Metric           string             `json:"metric"`
 	Count            int64              `json:"count"`
+	SyncedCount      int64              `json:"syncedCount"`
 	StripeCustomerID null.String        `json:"stripeCustomerId"`
 }
 
@@ -373,6 +375,7 @@ func (q *Queries) ListUnsyncedUsageBuckets(ctx context.Context, arg ListUnsynced
 			&i.PeriodStart,
 			&i.Metric,
 			&i.Count,
+			&i.SyncedCount,
 			&i.StripeCustomerID,
 		); err != nil {
 			return nil, err
@@ -419,18 +422,23 @@ func (q *Queries) MarkSubscriptionPastDueByStripeSubscriptionID(ctx context.Cont
 
 const markUsageBucketSynced = `-- name: MarkUsageBucketSynced :execrows
 UPDATE usage_buckets
-SET synced_to_stripe_at = NOW()
+SET synced_count = synced_count + $4::bigint,
+    synced_to_stripe_at = CASE
+        WHEN synced_count + $4::bigint >= count THEN NOW()
+        ELSE NULL
+    END
 WHERE org_id = $1
   AND period_start = $2
   AND metric = $3
-  AND count = $4
+  AND synced_count = $5::bigint
 `
 
 type MarkUsageBucketSyncedParams struct {
-	OrgID       pgtype.UUID        `json:"orgId"`
-	PeriodStart pgtype.Timestamptz `json:"periodStart"`
-	Metric      string             `json:"metric"`
-	Count       int64              `json:"count"`
+	OrgID               pgtype.UUID        `json:"orgId"`
+	PeriodStart         pgtype.Timestamptz `json:"periodStart"`
+	Metric              string             `json:"metric"`
+	SyncedDelta         int64              `json:"syncedDelta"`
+	ExpectedSyncedCount int64              `json:"expectedSyncedCount"`
 }
 
 func (q *Queries) MarkUsageBucketSynced(ctx context.Context, arg MarkUsageBucketSyncedParams) (int64, error) {
@@ -438,7 +446,8 @@ func (q *Queries) MarkUsageBucketSynced(ctx context.Context, arg MarkUsageBucket
 		arg.OrgID,
 		arg.PeriodStart,
 		arg.Metric,
-		arg.Count,
+		arg.SyncedDelta,
+		arg.ExpectedSyncedCount,
 	)
 	if err != nil {
 		return 0, err

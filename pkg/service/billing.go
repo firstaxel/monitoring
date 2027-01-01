@@ -517,14 +517,24 @@ func (s *BillingService) FlushUnsyncedUsage(ctx context.Context) (FlushUsageResu
 			return result, fmt.Errorf("flush unsynced usage interrupted: %w", ctxErr)
 		}
 
+		delta := bucket.Count - bucket.SyncedCount
+		if delta <= 0 {
+			result.Skipped++
+
+			continue
+		}
+
 		orgID := formatUUID(bucket.OrgID)
 		periodUTC := bucket.PeriodStart.Time.UTC()
 		idempotencyKey := fmt.Sprintf("%s:%s:%s", orgID, periodUTC.Format(time.RFC3339), bucket.Metric)
+		if bucket.SyncedCount > 0 {
+			idempotencyKey = fmt.Sprintf("%s:%d", idempotencyKey, bucket.SyncedCount)
+		}
 
 		if err := s.stripe.CreateMeterEvent(ctx, billing.MeterEventRequest{
 			EventName:        bucket.Metric,
 			StripeCustomerID: strings.TrimSpace(bucket.StripeCustomerID.String),
-			Value:            bucket.Count,
+			Value:            delta,
 			Timestamp:        periodUTC,
 			IdempotencyKey:   idempotencyKey,
 		}); err != nil {
@@ -541,10 +551,11 @@ func (s *BillingService) FlushUnsyncedUsage(ctx context.Context) (FlushUsageResu
 		}
 
 		updated, err := s.repo.MarkUsageBucketSynced(ctx, billingsqlc.MarkUsageBucketSyncedParams{
-			OrgID:       bucket.OrgID,
-			PeriodStart: bucket.PeriodStart,
-			Metric:      bucket.Metric,
-			Count:       bucket.Count,
+			OrgID:               bucket.OrgID,
+			PeriodStart:         bucket.PeriodStart,
+			Metric:              bucket.Metric,
+			SyncedDelta:         delta,
+			ExpectedSyncedCount: bucket.SyncedCount,
 		})
 		if err != nil {
 			result.Failed++
@@ -594,7 +605,9 @@ type stripeSubscriptionObject struct {
 	Metadata           map[string]string `json:"metadata"`
 	Items              struct {
 		Data []struct {
-			Price struct {
+			CurrentPeriodStart int64 `json:"current_period_start"`
+			CurrentPeriodEnd   int64 `json:"current_period_end"`
+			Price              struct {
 				ID string `json:"id"`
 			} `json:"price"`
 		} `json:"data"`
@@ -781,14 +794,25 @@ func (s *BillingService) applySubscriptionUpdated(
 		return "", err
 	}
 
+	periodStart := obj.CurrentPeriodStart
+	periodEnd := obj.CurrentPeriodEnd
+	if len(obj.Items.Data) > 0 {
+		if periodStart <= 0 {
+			periodStart = obj.Items.Data[0].CurrentPeriodStart
+		}
+		if periodEnd <= 0 {
+			periodEnd = obj.Items.Data[0].CurrentPeriodEnd
+		}
+	}
+
 	if _, err := q.UpsertSubscription(ctx, billingsqlc.UpsertSubscriptionParams{
 		OrgID:                orgUUID,
 		StripeCustomerID:     nullStringFromTrimmed(customerID),
 		StripeSubscriptionID: nullStringFromTrimmed(subID),
 		PlanID:               planID,
 		Status:               status,
-		CurrentPeriodStart:   unixToTimestamptz(obj.CurrentPeriodStart),
-		CurrentPeriodEnd:     unixToTimestamptz(obj.CurrentPeriodEnd),
+		CurrentPeriodStart:   unixToTimestamptz(periodStart),
+		CurrentPeriodEnd:     unixToTimestamptz(periodEnd),
 		CancelAtPeriodEnd:    obj.CancelAtPeriodEnd,
 	}); err != nil {
 		if db.IsUniqueViolation(err) {
@@ -872,6 +896,11 @@ func (s *BillingService) applyInvoicePaymentFailed(
 		if !db.IsNotFound(err) {
 			return "", fmt.Errorf("mark subscription past due by subscription id: %w", err)
 		}
+
+		// Never fall back to customer_id when the invoice references a specific
+		// subscription ID, or a stale invoice for a replaced subscription could
+		// mark a newer active subscription past_due.
+		return "", nil
 	}
 
 	if customerID != "" {

@@ -36,6 +36,7 @@ CREATE TABLE usage_buckets (
     period_start TIMESTAMPTZ NOT NULL,
     metric TEXT NOT NULL CHECK (metric IN ('actions_intercepted', 'snapshot_bytes')),
     count BIGINT NOT NULL DEFAULT 0,
+    synced_count BIGINT NOT NULL DEFAULT 0 CHECK (synced_count >= 0),
     synced_to_stripe_at TIMESTAMPTZ,
     PRIMARY KEY (org_id, period_start, metric)
 );
@@ -48,7 +49,7 @@ CREATE TABLE stripe_events (
 
 CREATE INDEX idx_subscriptions_plan_id ON subscriptions (plan_id);
 CREATE INDEX idx_usage_buckets_unsynced ON usage_buckets (period_start ASC, org_id, metric)
-    WHERE synced_to_stripe_at IS NULL;
+    WHERE count > synced_count;
 
 -- +goose Down
 DROP TABLE IF EXISTS stripe_events;

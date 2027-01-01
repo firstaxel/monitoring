@@ -168,7 +168,7 @@ SET count = usage_buckets.count + EXCLUDED.count,
         WHEN EXCLUDED.count > 0 THEN NULL
         ELSE usage_buckets.synced_to_stripe_at
     END
-RETURNING org_id, period_start, metric, count, synced_to_stripe_at;
+RETURNING org_id, period_start, metric, count, synced_count, synced_to_stripe_at;
 
 -- name: SumUsageByOrgAndPeriod :many
 SELECT
@@ -194,11 +194,11 @@ SELECT
     u.period_start,
     u.metric,
     u.count,
+    u.synced_count,
     s.stripe_customer_id
 FROM usage_buckets u
 JOIN subscriptions s ON s.org_id = u.org_id
-WHERE u.synced_to_stripe_at IS NULL
-  AND u.count > 0
+WHERE u.count > u.synced_count
   AND u.period_start < sqlc.arg('before')::timestamptz
   AND s.stripe_customer_id IS NOT NULL
   AND s.stripe_customer_id <> ''
@@ -207,11 +207,15 @@ LIMIT sqlc.arg('limit_count');
 
 -- name: MarkUsageBucketSynced :execrows
 UPDATE usage_buckets
-SET synced_to_stripe_at = NOW()
+SET synced_count = synced_count + sqlc.arg('synced_delta')::bigint,
+    synced_to_stripe_at = CASE
+        WHEN synced_count + sqlc.arg('synced_delta')::bigint >= count THEN NOW()
+        ELSE NULL
+    END
 WHERE org_id = $1
   AND period_start = $2
   AND metric = $3
-  AND count = $4;
+  AND synced_count = sqlc.arg('expected_synced_count')::bigint;
 
 -- name: RecordStripeEvent :execrows
 INSERT INTO stripe_events (event_id, event_type)
