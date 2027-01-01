@@ -30,14 +30,14 @@ LOAD_BILLING_DATABASE_URL := if [ -z "$$BILLING_DATABASE_URL" ]; then [ -n "$$DA
 help: ## Show available targets
 	@awk 'BEGIN { FS = ":.*## " } /^[a-zA-Z_-]+:.*## / { printf "  %-24s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
-.PHONY: dev build build-all build-server build-cli build-auth build-policy build-journal build-notification build-billing build-worker generate proto fix format lint test
+.PHONY: dev build build-all build-server build-cli build-auth build-policy build-journal build-notification build-billing build-worker build-gateway generate proto fix format lint test
 
 dev: ## Run the application
 	go run ./cmd/monitoring
 
 build: build-all ## Compile all service and CLI binaries to bin/
 
-build-all: build-server build-cli build-auth build-policy build-journal build-notification build-billing build-worker ## Compile all binaries to bin/
+build-all: build-server build-cli build-auth build-policy build-journal build-notification build-billing build-worker build-gateway ## Compile all binaries to bin/
 
 build-server: ## Compile the legacy server binary to bin/monitoring
 	go build -trimpath -o bin/monitoring ./cmd/monitoring
@@ -62,6 +62,9 @@ build-billing: ## Compile the billing service binary to bin/billing
 
 build-worker: ## Compile the worker binary to bin/worker
 	go build -trimpath -o bin/worker ./cmd/worker
+
+build-gateway: ## Compile the gateway binary to bin/gateway
+	go build -trimpath -o bin/gateway ./cmd/gateway
 
 generate: proto ## Run code generation
 	go generate ./...
