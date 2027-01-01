@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -15,6 +16,8 @@ import (
 	billingv1 "github.com/firstaxel/monitoring/gen/billing/v1"
 	"github.com/firstaxel/monitoring/gen/billing/v1/billingv1connect"
 	"github.com/firstaxel/monitoring/pkg/apperr"
+	"github.com/firstaxel/monitoring/pkg/billing"
+	"github.com/firstaxel/monitoring/pkg/middleware"
 	"github.com/firstaxel/monitoring/pkg/respond"
 	"github.com/firstaxel/monitoring/pkg/service"
 )
@@ -39,10 +42,22 @@ type BillingService interface {
 	CreateBillingPortalSession(ctx context.Context, req service.CreateBillingPortalSessionRequest) (service.BillingPortalSessionResult, error)
 }
 
+// BillingHandlerOption configures optional collaborators on BillingHandler.
+type BillingHandlerOption func(*BillingHandler)
+
+// WithQuotaEnforcer attaches the billing.QuotaEnforcer used by the
+// internal-only CheckStartRun, CheckAddMember, and GetRetentionDays RPCs.
+func WithQuotaEnforcer(enforcer billing.QuotaEnforcer) BillingHandlerOption {
+	return func(h *BillingHandler) {
+		h.quota = enforcer
+	}
+}
+
 // BillingHandler implements billing.v1.BillingService over Connect-Go and
 // exposes the Stripe HTTP webhook endpoint.
 type BillingHandler struct {
-	svc BillingService
+	svc   BillingService
+	quota billing.QuotaEnforcer
 }
 
 var (
@@ -51,8 +66,15 @@ var (
 )
 
 // NewBillingHandler creates a BillingHandler backed by svc.
-func NewBillingHandler(svc BillingService) *BillingHandler {
-	return &BillingHandler{svc: svc}
+func NewBillingHandler(svc BillingService, opts ...BillingHandlerOption) *BillingHandler {
+	h := &BillingHandler{svc: svc}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
+	}
+
+	return h
 }
 
 // GetSubscription returns the active or default subscription for the active org.
@@ -189,6 +211,99 @@ func (h *BillingHandler) CreateBillingPortalSession(
 		SessionId: result.SessionID,
 		Url:       result.URL,
 	}), nil
+}
+
+// CheckStartRun enforces monthly action quota for internal callers such as
+// cmd/journal. It is protected by InternalAuthInterceptor and excluded from
+// gateway DefaultRPCPolicies.
+func (h *BillingHandler) CheckStartRun(
+	ctx context.Context,
+	req *connect.Request[billingv1.CheckStartRunRequest],
+) (*connect.Response[billingv1.CheckStartRunResponse], error) {
+	if h.quota == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("quota enforcer is not configured"))
+	}
+
+	orgID, err := requireInternalOrgID(ctx, req.Msg.GetOrgId())
+	if err != nil {
+		return nil, err
+	}
+
+	if err := h.quota.CheckStartRun(ctx, orgID); err != nil {
+		return nil, toConnectError(ctx, err)
+	}
+
+	return connect.NewResponse(&billingv1.CheckStartRunResponse{}), nil
+}
+
+// CheckAddMember enforces organization member seat limits for internal callers
+// such as cmd/auth. It is protected by InternalAuthInterceptor and excluded
+// from gateway DefaultRPCPolicies.
+func (h *BillingHandler) CheckAddMember(
+	ctx context.Context,
+	req *connect.Request[billingv1.CheckAddMemberRequest],
+) (*connect.Response[billingv1.CheckAddMemberResponse], error) {
+	if h.quota == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("quota enforcer is not configured"))
+	}
+
+	orgID, err := requireInternalOrgID(ctx, req.Msg.GetOrgId())
+	if err != nil {
+		return nil, err
+	}
+
+	if err := h.quota.CheckAddMember(ctx, orgID); err != nil {
+		return nil, toConnectError(ctx, err)
+	}
+
+	return connect.NewResponse(&billingv1.CheckAddMemberResponse{}), nil
+}
+
+// GetRetentionDays returns the snapshot retention window (0 = forever) for an
+// organization on behalf of internal callers. It is protected by
+// InternalAuthInterceptor and excluded from gateway DefaultRPCPolicies.
+func (h *BillingHandler) GetRetentionDays(
+	ctx context.Context,
+	req *connect.Request[billingv1.GetRetentionDaysRequest],
+) (*connect.Response[billingv1.GetRetentionDaysResponse], error) {
+	if h.quota == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("quota enforcer is not configured"))
+	}
+
+	orgID, err := requireInternalOrgID(ctx, req.Msg.GetOrgId())
+	if err != nil {
+		return nil, err
+	}
+
+	days, err := h.quota.RetentionDays(ctx, orgID)
+	if err != nil {
+		return nil, toConnectError(ctx, err)
+	}
+
+	clamped := max(0, min(days, math.MaxInt32))
+
+	return connect.NewResponse(&billingv1.GetRetentionDaysResponse{
+		RetentionDays: int32(clamped),
+	}), nil
+}
+
+// requireInternalOrgID validates org_id for internal-only RPCs. It permits
+// user-scoped forwarded principals that lack an active OrgID (such as
+// AcceptInvitation), while still rejecting mismatches when an org-scoped
+// principal is attached.
+func requireInternalOrgID(ctx context.Context, rawOrgID string) (string, error) {
+	orgID := strings.TrimSpace(rawOrgID)
+	if orgID == "" {
+		return "", connect.NewError(connect.CodeInvalidArgument, errors.New("org_id is required"))
+	}
+
+	if principal, ok := middleware.PrincipalFromContext(ctx); ok && principal.AuthMethod != middleware.AuthMethodDisabled {
+		if principalOrg := strings.TrimSpace(principal.OrgID); principalOrg != "" && !strings.EqualFold(orgID, principalOrg) {
+			return "", connect.NewError(connect.CodePermissionDenied, errors.New("requested tenant does not match authenticated organization"))
+		}
+	}
+
+	return orgID, nil
 }
 
 // StripeWebhook handles POST /webhooks/stripe using the handler's service.

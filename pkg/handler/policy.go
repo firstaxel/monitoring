@@ -3,6 +3,8 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 
 	"connectrpc.com/connect"
 
@@ -17,6 +19,7 @@ type PolicyService interface {
 	UpdatePolicy(ctx context.Context, req service.UpdatePolicyRequest) (service.Policy, error)
 	TestPolicy(ctx context.Context, req service.TestPolicyRequest) (service.TestPolicyResult, error)
 	ListPolicyVersions(ctx context.Context, tenantID string, limit int32) ([]service.PolicyVersion, error)
+	ResolveConnectorSecret(ctx context.Context, orgID, name string) (string, error)
 }
 
 // PolicyHandler implements policy.v1.PolicyService over Connect-Go.
@@ -137,6 +140,33 @@ func (h *PolicyHandler) ListPolicyVersions(
 
 	return connect.NewResponse(&policyv1.ListPolicyVersionsResponse{
 		Versions: pbVersions,
+	}), nil
+}
+
+// ResolveConnectorSecret decrypts and returns a named connector secret for
+// internal callers such as cmd/journal. It is protected by
+// InternalAuthInterceptor and excluded from gateway DefaultRPCPolicies.
+func (h *PolicyHandler) ResolveConnectorSecret(
+	ctx context.Context,
+	req *connect.Request[policyv1.ResolveConnectorSecretRequest],
+) (*connect.Response[policyv1.ResolveConnectorSecretResponse], error) {
+	orgID, err := requireOrgID(ctx, new(req.Msg.GetOrgId()))
+	if err != nil {
+		return nil, err
+	}
+
+	name := strings.TrimSpace(req.Msg.GetName())
+	if name == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("name is required"))
+	}
+
+	value, err := h.svc.ResolveConnectorSecret(ctx, orgID, name)
+	if err != nil {
+		return nil, toConnectError(ctx, err)
+	}
+
+	return connect.NewResponse(&policyv1.ResolveConnectorSecretResponse{
+		Value: value,
 	}), nil
 }
 

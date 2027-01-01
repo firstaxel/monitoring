@@ -11,6 +11,7 @@ import (
 )
 
 type Querier interface {
+	CountMembersByOrg(ctx context.Context, orgID pgtype.UUID) (int64, error)
 	CountOrgOwners(ctx context.Context, orgID pgtype.UUID) (int64, error)
 	CountUsers(ctx context.Context) (int64, error)
 	CreateAPIKey(ctx context.Context, arg CreateAPIKeyParams) (ApiKey, error)

@@ -31,6 +31,7 @@ import (
 	"github.com/firstaxel/monitoring/pkg/apperr"
 	"github.com/firstaxel/monitoring/pkg/db"
 	authsqlc "github.com/firstaxel/monitoring/pkg/db/auth/sqlc"
+	"github.com/firstaxel/monitoring/pkg/events"
 )
 
 // Organization RBAC role constants stored in auth_db.memberships and invitations.
@@ -192,6 +193,17 @@ func WithMemberQuotaEnforcer(enforcer MemberQuotaEnforcer) AuthOption {
 		s.quotaMu.Lock()
 		s.memberQuota = enforcer
 		s.quotaMu.Unlock()
+	}
+}
+
+// WithAuthEventBus installs an optional event bus used to publish
+// AuthInvalidatedEvent messages on logout, API key revocation, and membership
+// changes. Publish errors are logged and never fail auth mutations.
+func WithAuthEventBus(bus events.Bus) AuthOption {
+	return func(s *AuthService) {
+		s.busMu.Lock()
+		s.bus = bus
+		s.busMu.Unlock()
 	}
 }
 
@@ -404,6 +416,7 @@ type RefreshTokenRequest struct {
 type LogoutRequest struct {
 	SessionID    string
 	RefreshToken string
+	UserID       string
 }
 
 // OAuthCallbackRequest contains the authorization code callback fields from
@@ -536,6 +549,9 @@ type AuthService struct {
 
 	quotaMu     sync.RWMutex
 	memberQuota MemberQuotaEnforcer
+
+	busMu sync.RWMutex
+	bus   events.Bus
 }
 
 // NewAuthService creates an AuthService backed by repo and configured by cfg.
@@ -968,11 +984,47 @@ func (s *AuthService) Logout(ctx context.Context, req LogoutRequest) error {
 		}
 	}
 
+	invalidationKey := sidStr
+	if invalidationKey == "" && rawRefresh != "" {
+		invalidationKey = sha256Hex(rawRefresh)
+	}
+	userID := strings.TrimSpace(req.UserID)
+	publishBestEffort(ctx, s.eventBus(), "", events.SubjectAuthInvalidated, func(env events.Envelope) any {
+		return events.AuthInvalidatedEvent{
+			Envelope: env,
+			Kind:     "session",
+			Key:      invalidationKey,
+			UserID:   userID,
+		}
+	})
+
 	slog.InfoContext(ctx, "session logged out",
 		slog.String("session_id", sidStr),
 	)
 
 	return nil
+}
+
+func (s *AuthService) eventBus() events.Bus {
+	s.busMu.RLock()
+	defer s.busMu.RUnlock()
+
+	return s.bus
+}
+
+// CountOrgMembers returns the number of active memberships in orgID.
+func (s *AuthService) CountOrgMembers(ctx context.Context, orgID string) (int64, error) {
+	oid, err := parseUUID("org_id", orgID)
+	if err != nil {
+		return 0, err
+	}
+
+	count, err := s.repo.CountMembersByOrg(ctx, oid)
+	if err != nil {
+		return 0, fmt.Errorf("count org members: %w", err)
+	}
+
+	return count, nil
 }
 
 // OAuthCallback exchanges a GitHub or Google authorization code for user info,
@@ -1641,6 +1693,14 @@ func (s *AuthService) UpdateMemberRole(ctx context.Context, req UpdateMemberRole
 		return Membership{}, err
 	}
 
+	publishBestEffort(ctx, s.eventBus(), formatUUID(updated.OrgID), events.SubjectAuthInvalidated, func(env events.Envelope) any {
+		return events.AuthInvalidatedEvent{
+			Envelope: env,
+			Kind:     "membership",
+			UserID:   formatUUID(updated.UserID),
+		}
+	})
+
 	slog.InfoContext(ctx, "member role updated",
 		slog.String("org_id", formatUUID(updated.OrgID)),
 		slog.String("user_id", formatUUID(updated.UserID)),
@@ -1710,6 +1770,14 @@ func (s *AuthService) RemoveMember(ctx context.Context, req RemoveMemberRequest)
 	if err != nil {
 		return err
 	}
+
+	publishBestEffort(ctx, s.eventBus(), formatUUID(orgID), events.SubjectAuthInvalidated, func(env events.Envelope) any {
+		return events.AuthInvalidatedEvent{
+			Envelope: env,
+			Kind:     "membership",
+			UserID:   formatUUID(userID),
+		}
+	})
 
 	slog.InfoContext(ctx, "member removed",
 		slog.String("org_id", formatUUID(orgID)),
@@ -1877,6 +1945,14 @@ func (s *AuthService) RevokeAPIKey(ctx context.Context, req RevokeAPIKeyRequest)
 
 		return APIKey{}, fmt.Errorf("revoke api key: %w", err)
 	}
+
+	publishBestEffort(ctx, s.eventBus(), formatUUID(row.OrgID), events.SubjectAuthInvalidated, func(env events.Envelope) any {
+		return events.AuthInvalidatedEvent{
+			Envelope: env,
+			Kind:     "api_key",
+			Key:      row.KeyHash,
+		}
+	})
 
 	slog.InfoContext(ctx, "api key revoked",
 		slog.String("org_id", formatUUID(row.OrgID)),

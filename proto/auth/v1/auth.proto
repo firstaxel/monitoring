@@ -212,6 +212,34 @@ message RevokeAPIKeyResponse {
   APIKey api_key = 1;
 }
 
+// AuthenticateBearerRequest validates a bearer JWT or API key on behalf of an
+// internal caller such as cmd/gateway.
+message AuthenticateBearerRequest {
+  string token = 1;
+  optional string requested_org_id = 2;
+}
+
+// AuthenticateBearerResponse returns the verified caller principal.
+message AuthenticateBearerResponse {
+  string user_id = 1;
+  string org_id = 2;
+  string session_id = 3;
+  string role = 4;
+  repeated string scopes = 5;
+  string auth_method = 6;
+  map<string, string> claims = 7;
+}
+
+// CountOrgMembersRequest requests the active member count for an organization.
+message CountOrgMembersRequest {
+  string org_id = 1;
+}
+
+// CountOrgMembersResponse returns the active member count for an organization.
+message CountOrgMembersResponse {
+  int64 count = 1;
+}
+
 // AuthService provides self-contained authentication, multi-org RBAC, OAuth
 // callback exchange, email verification, and scoped API key management.
 service AuthService {
@@ -230,4 +258,9 @@ service AuthService {
   rpc CreateAPIKey(CreateAPIKeyRequest) returns (CreateAPIKeyResponse);
   rpc ListAPIKeys(ListAPIKeysRequest) returns (ListAPIKeysResponse);
   rpc RevokeAPIKey(RevokeAPIKeyRequest) returns (RevokeAPIKeyResponse);
+
+  // Internal-only RPCs protected by InternalAuthInterceptor and excluded from
+  // gateway DefaultRPCPolicies.
+  rpc AuthenticateBearer(AuthenticateBearerRequest) returns (AuthenticateBearerResponse);
+  rpc CountOrgMembers(CountOrgMembersRequest) returns (CountOrgMembersResponse);
 }

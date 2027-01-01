@@ -64,10 +64,26 @@ message ListPolicyVersionsResponse {
   repeated PolicyVersion versions = 1;
 }
 
+// ResolveConnectorSecretRequest requests decryption of a named connector secret
+// on behalf of an internal service caller such as cmd/journal.
+message ResolveConnectorSecretRequest {
+  string org_id = 1;
+  string name = 2;
+}
+
+// ResolveConnectorSecretResponse returns the decrypted connector secret value.
+message ResolveConnectorSecretResponse {
+  string value = 1;
+}
+
 // PolicyService manages tenant tool-classification policies and version history.
 service PolicyService {
   rpc GetPolicy(GetPolicyRequest) returns (GetPolicyResponse);
   rpc UpdatePolicy(UpdatePolicyRequest) returns (UpdatePolicyResponse);
   rpc TestPolicy(TestPolicyRequest) returns (TestPolicyResponse);
   rpc ListPolicyVersions(ListPolicyVersionsRequest) returns (ListPolicyVersionsResponse);
+
+  // Internal-only RPC protected by InternalAuthInterceptor and excluded from
+  // gateway DefaultRPCPolicies.
+  rpc ResolveConnectorSecret(ResolveConnectorSecretRequest) returns (ResolveConnectorSecretResponse);
 }

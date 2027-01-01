@@ -96,6 +96,32 @@ message CreateBillingPortalSessionResponse {
   string url = 2;
 }
 
+// CheckStartRunRequest checks whether an organization may start a new run.
+message CheckStartRunRequest {
+  string org_id = 1;
+}
+
+// CheckStartRunResponse is returned when starting a new run is permitted.
+message CheckStartRunResponse {}
+
+// CheckAddMemberRequest checks whether an organization may add another member.
+message CheckAddMemberRequest {
+  string org_id = 1;
+}
+
+// CheckAddMemberResponse is returned when adding another member is permitted.
+message CheckAddMemberResponse {}
+
+// GetRetentionDaysRequest requests the snapshot retention window for an org.
+message GetRetentionDaysRequest {
+  string org_id = 1;
+}
+
+// GetRetentionDaysResponse returns snapshot retention days (0 = forever).
+message GetRetentionDaysResponse {
+  int32 retention_days = 1;
+}
+
 // BillingService manages organization plans, subscriptions, metered usage,
 // and self-serve Stripe Checkout and Billing Portal sessions.
 service BillingService {
@@ -104,4 +130,10 @@ service BillingService {
   rpc GetUsage(GetUsageRequest) returns (GetUsageResponse);
   rpc CreateCheckoutSession(CreateCheckoutSessionRequest) returns (CreateCheckoutSessionResponse);
   rpc CreateBillingPortalSession(CreateBillingPortalSessionRequest) returns (CreateBillingPortalSessionResponse);
+
+  // Internal-only RPCs protected by InternalAuthInterceptor and excluded from
+  // gateway DefaultRPCPolicies.
+  rpc CheckStartRun(CheckStartRunRequest) returns (CheckStartRunResponse);
+  rpc CheckAddMember(CheckAddMemberRequest) returns (CheckAddMemberResponse);
+  rpc GetRetentionDays(GetRetentionDaysRequest) returns (GetRetentionDaysResponse);
 }

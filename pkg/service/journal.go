@@ -15,6 +15,7 @@ import (
 	"github.com/firstaxel/monitoring/pkg/adapter"
 	"github.com/firstaxel/monitoring/pkg/db"
 	journalsqlc "github.com/firstaxel/monitoring/pkg/db/journal/sqlc"
+	"github.com/firstaxel/monitoring/pkg/events"
 	"github.com/firstaxel/monitoring/pkg/policy"
 )
 
@@ -153,6 +154,9 @@ type JournalService struct {
 	quotaMu       sync.RWMutex
 	quotaEnforcer RunQuotaEnforcer
 
+	busMu sync.RWMutex
+	bus   events.Bus
+
 	leaseMu          sync.Mutex
 	rollbackLeases   map[string]*rollbackLease
 	rollbackLeaseTTL time.Duration
@@ -183,6 +187,17 @@ func WithQuotaEnforcer(enforcer RunQuotaEnforcer) JournalOption {
 		s.quotaMu.Lock()
 		s.quotaEnforcer = enforcer
 		s.quotaMu.Unlock()
+	}
+}
+
+// WithJournalEventBus installs an optional event bus for publishing run
+// lifecycle, ActionRecordedEvent, and RollbackEvent messages. Publish errors
+// are logged and never fail runs, actions, or rollbacks.
+func WithJournalEventBus(bus events.Bus) JournalOption {
+	return func(s *JournalService) {
+		s.busMu.Lock()
+		s.bus = bus
+		s.busMu.Unlock()
 	}
 }
 
@@ -291,6 +306,7 @@ func (s *JournalService) StartRun(ctx context.Context, req StartRunRequest) (Run
 
 	run := runFromRow(row)
 	s.publishRun(ctx, run)
+	s.publishRunLifecycleEvent(ctx, events.SubjectRunStarted, run)
 
 	slog.InfoContext(ctx, "run started",
 		slog.String("run_id", run.ID),
@@ -378,6 +394,7 @@ func (s *JournalService) RecordRemoteAction(ctx context.Context, req RecordRemot
 	}
 
 	s.publishAction(saveCtx, action)
+	s.publishActionRecordedEvent(saveCtx, formatUUID(tid), action)
 
 	return action, nil
 }
@@ -477,6 +494,7 @@ func (s *JournalService) CompleteRun(ctx context.Context, tenantID, runID string
 
 	run := s.hydrateRun(ctx, updated)
 	s.publishRun(ctx, run)
+	s.publishRunLifecycleEvent(ctx, events.SubjectRunCompleted, run)
 
 	slog.InfoContext(ctx, "run completed",
 		slog.String("run_id", run.ID),
@@ -729,6 +747,82 @@ func (s *JournalService) SubscribeRun(ctx context.Context, tenantID, runID strin
 	}
 
 	return ch, unsubscribe, nil
+}
+
+type runLifecycleEvent struct {
+	events.Envelope
+	RunID      string `json:"run_id"`
+	Status     string `json:"status"`
+	ClientName string `json:"client_name,omitempty"`
+	DryRun     bool   `json:"dry_run,omitempty"`
+}
+
+func (s *JournalService) eventBus() events.Bus {
+	s.busMu.RLock()
+	defer s.busMu.RUnlock()
+
+	return s.bus
+}
+
+func (s *JournalService) publishActionRecordedEvent(ctx context.Context, tenantID string, action Action) {
+	payloadBytes := int64(len(action.ArgumentsJSON) + len(action.BeforeStateJSON) + len(action.AfterStateJSON) + len(action.InversePlanJSON))
+
+	publishBestEffort(ctx, s.eventBus(), tenantID, events.SubjectActionRecorded, func(env events.Envelope) any {
+		return events.ActionRecordedEvent{
+			Envelope:       env,
+			RunID:          action.RunID,
+			ActionID:       action.ID,
+			SeqNum:         int64(action.SeqNum),
+			ToolName:       action.ToolName,
+			Adapter:        action.AdapterName,
+			Classification: action.Classification,
+			Status:         action.Status,
+			PayloadBytes:   payloadBytes,
+		}
+	})
+}
+
+func (s *JournalService) publishRunLifecycleEvent(ctx context.Context, subject string, run Run) {
+	publishBestEffort(ctx, s.eventBus(), run.TenantID, subject, func(env events.Envelope) any {
+		return runLifecycleEvent{
+			Envelope:   env,
+			RunID:      run.ID,
+			Status:     run.Status,
+			ClientName: run.ClientName,
+			DryRun:     run.DryRun,
+		}
+	})
+}
+
+func (s *JournalService) publishRollbackEvent(
+	ctx context.Context,
+	tenantID string,
+	subject string,
+	runID string,
+	status string,
+	rolledBackCount int,
+	failedCount int,
+	skippedCount int,
+	targetSeq *int32,
+	errMsg string,
+) {
+	var targetSeq64 *int64
+	if targetSeq != nil {
+		targetSeq64 = new(int64(*targetSeq))
+	}
+
+	publishBestEffort(ctx, s.eventBus(), tenantID, subject, func(env events.Envelope) any {
+		return events.RollbackEvent{
+			Envelope:        env,
+			RunID:           runID,
+			Status:          status,
+			RolledBackCount: rolledBackCount,
+			FailedCount:     failedCount,
+			SkippedCount:    skippedCount,
+			TargetSeq:       targetSeq64,
+			ErrorMessage:    errMsg,
+		}
+	})
 }
 
 func (s *JournalService) publishAction(ctx context.Context, action Action) {

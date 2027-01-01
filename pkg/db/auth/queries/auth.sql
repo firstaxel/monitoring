@@ -100,6 +100,11 @@ SELECT COUNT(*)
 FROM memberships
 WHERE org_id = $1 AND role = 'OWNER';
 
+-- name: CountMembersByOrg :one
+SELECT COUNT(*)
+FROM memberships
+WHERE org_id = $1;
+
 -- name: UpdateMembershipRole :one
 UPDATE memberships
 SET role = $3

@@ -20,6 +20,7 @@ import (
 	"github.com/firstaxel/monitoring/pkg/apperr"
 	"github.com/firstaxel/monitoring/pkg/db"
 	policysqlc "github.com/firstaxel/monitoring/pkg/db/policy/sqlc"
+	"github.com/firstaxel/monitoring/pkg/events"
 	"github.com/firstaxel/monitoring/pkg/policy"
 	"github.com/firstaxel/monitoring/pkg/secretbox"
 )
@@ -93,12 +94,26 @@ func WithEncryptionKey(key []byte) PolicyOption {
 	}
 }
 
+// WithPolicyEventBus installs an optional event bus used to publish
+// PolicyUpdatedEvent messages on UpdatePolicy. Publish errors are logged and
+// never fail policy updates.
+func WithPolicyEventBus(bus events.Bus) PolicyOption {
+	return func(s *PolicyService) {
+		s.busMu.Lock()
+		s.bus = bus
+		s.busMu.Unlock()
+	}
+}
+
 // PolicyService manages tenant tool-classification policies, version history,
 // and encrypted per-organization connector secrets backed exclusively by policy_db.
 type PolicyService struct {
 	repo     PolicyRepository
 	fallback *policy.Engine
 	adapters *adapter.Registry
+
+	busMu sync.RWMutex
+	bus   events.Bus
 
 	keyMu         sync.RWMutex
 	encryptionKey []byte
@@ -396,8 +411,19 @@ func (s *PolicyService) UpdatePolicy(ctx context.Context, req UpdatePolicyReques
 		return Policy{}, err
 	}
 
+	tenantIDStr := formatUUID(tid)
+	versionIDStr := formatUUID(versionID)
+
+	publishBestEffort(ctx, s.eventBus(), tenantIDStr, events.SubjectPolicyUpdated, func(env events.Envelope) any {
+		return events.PolicyUpdatedEvent{
+			Envelope: env,
+			PolicyID: versionIDStr,
+			Version:  int64(updated.Version),
+		}
+	})
+
 	slog.InfoContext(ctx, "policy updated",
-		slog.String("tenant_id", formatUUID(tid)),
+		slog.String("tenant_id", tenantIDStr),
 		slog.Int("version", int(updated.Version)),
 	)
 
@@ -408,6 +434,13 @@ func (s *PolicyService) UpdatePolicy(ctx context.Context, req UpdatePolicyReques
 		UpdatedAt:  timestampToTime(updated.UpdatedAt),
 		IsDefault:  false,
 	}, nil
+}
+
+func (s *PolicyService) eventBus() events.Bus {
+	s.busMu.RLock()
+	defer s.busMu.RUnlock()
+
+	return s.bus
 }
 
 // ListPolicyVersions returns historical policy versions for tenantID ordered by

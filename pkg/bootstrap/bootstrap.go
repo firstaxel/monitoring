@@ -4,9 +4,9 @@ package bootstrap
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -18,53 +18,114 @@ import (
 	"github.com/firstaxel/monitoring/pkg/policy"
 )
 
-// Config holds the environment configuration shared by the server and CLI.
+// Config holds the environment configuration shared by the domain service
+// binaries, background worker, legacy monolith server, and CLI.
 type Config struct {
-	LogLevel           slog.Level    `env:"LOG_LEVEL,default=info"`
-	LogFormat          log.Format    `env:"LOG_FORMAT,default=auto"`
-	DatabaseURL        string        `env:"DATABASE_URL"`
-	PolicyDBURL        string        `env:"POLICY_DATABASE_URL"`
-	JournalDBURL       string        `env:"JOURNAL_DATABASE_URL"`
-	AutoMigrate        bool          `env:"AUTO_MIGRATE,default=false"`
-	DefaultTenantID    string        `env:"DEFAULT_TENANT_ID,default=00000000-0000-0000-0000-000000000000"`
-	CORSAllowedOrigins string        `env:"CORS_ALLOWED_ORIGINS"`
-	TargetDatabaseURL  string        `env:"TARGET_DATABASE_URL"`
-	PolicyFile         string        `env:"POLICY_FILE"`
-	AgentUndoDBPath    string        `env:"AGENT_UNDO_DB_PATH"`
-	AgentUndoServerURL string        `env:"AGENT_UNDO_SERVER_URL"`
-	AgentUndoAPIKey    string        `env:"AGENT_UNDO_API_KEY"`
-	Port               string        `env:"PORT,default=8080"`
-	ReadTimeout        time.Duration `env:"READ_TIMEOUT,default=10s"`
-	WriteTimeout       time.Duration `env:"WRITE_TIMEOUT,default=10s"`
-	ShutdownTimeout    time.Duration `env:"SHUTDOWN_TIMEOUT,default=10s"`
+	LogLevel                 slog.Level    `env:"LOG_LEVEL,default=info"`
+	LogFormat                log.Format    `env:"LOG_FORMAT,default=auto"`
+	DatabaseURL              string        `env:"DATABASE_URL"`
+	AuthDBURL                string        `env:"AUTH_DATABASE_URL"`
+	PolicyDBURL              string        `env:"POLICY_DATABASE_URL"`
+	JournalDBURL             string        `env:"JOURNAL_DATABASE_URL"`
+	NotificationDBURL        string        `env:"NOTIFICATION_DATABASE_URL"`
+	BillingDBURL             string        `env:"BILLING_DATABASE_URL"`
+	AutoMigrate              bool          `env:"AUTO_MIGRATE,default=false"`
+	DefaultTenantID          string        `env:"DEFAULT_TENANT_ID,default=00000000-0000-0000-0000-000000000000"`
+	CORSAllowedOrigins       string        `env:"CORS_ALLOWED_ORIGINS"`
+	TrustedProxies           string        `env:"TRUSTED_PROXIES"`
+	AuthCookieSecure         bool          `env:"AUTH_COOKIE_SECURE,default=true"`
+	InternalAuthSecret       string        `env:"INTERNAL_AUTH_SECRET"`
+	AuthServiceURL           string        `env:"AUTH_SERVICE_URL"`
+	PolicyServiceURL         string        `env:"POLICY_SERVICE_URL"`
+	JournalServiceURL        string        `env:"JOURNAL_SERVICE_URL"`
+	NotificationServiceURL   string        `env:"NOTIFICATION_SERVICE_URL"`
+	BillingServiceURL        string        `env:"BILLING_SERVICE_URL"`
+	AuthMode                 string        `env:"AUTH_MODE,default=enforced"`
+	AllowSignup              bool          `env:"ALLOW_SIGNUP,default=false"`
+	BootstrapAdminEmail      string        `env:"BOOTSTRAP_ADMIN_EMAIL"`
+	BootstrapAdminPassword   string        `env:"BOOTSTRAP_ADMIN_PASSWORD"`
+	BootstrapAdminOrg        string        `env:"BOOTSTRAP_ADMIN_ORG,default=Default"`
+	AllowServerLocalAdapters bool          `env:"ALLOW_SERVER_LOCAL_ADAPTERS,default=false"`
+	JWTSigningKey            string        `env:"JWT_SIGNING_KEY"`
+	EncryptionKey            string        `env:"ENCRYPTION_KEY"`
+	GitHubClientID           string        `env:"GITHUB_CLIENT_ID"`
+	GitHubClientSecret       string        `env:"GITHUB_CLIENT_SECRET"`
+	GoogleClientID           string        `env:"GOOGLE_CLIENT_ID"`
+	GoogleClientSecret       string        `env:"GOOGLE_CLIENT_SECRET"`
+	NATSURL                  string        `env:"NATS_URL"`
+	RedisURL                 string        `env:"REDIS_URL"`
+	EmailProvider            string        `env:"EMAIL_PROVIDER,default=smtp"`
+	EmailFrom                string        `env:"EMAIL_FROM"`
+	SMTPHost                 string        `env:"SMTP_HOST,default=localhost"`
+	SMTPPort                 int           `env:"SMTP_PORT,default=1025"`
+	SMTPUser                 string        `env:"SMTP_USER"`
+	SMTPPass                 string        `env:"SMTP_PASS"`
+	SMTPFrom                 string        `env:"SMTP_FROM,default=noreply@agent-undo.local"`
+	SMTPUseTLS               bool          `env:"SMTP_USE_TLS,default=false"`
+	SMTPRequireTLS           bool          `env:"SMTP_REQUIRE_TLS,default=false"`
+	SMTPAllowInsecureAuth    bool          `env:"SMTP_ALLOW_INSECURE_AUTH,default=false"`
+	ResendAPIKey             string        `env:"RESEND_API_KEY"`
+	AllowPrivateWebhooks     bool          `env:"ALLOW_PRIVATE_WEBHOOKS,default=false"`
+	DefaultRetentionDays     int           `env:"DEFAULT_RETENTION_DAYS,default=0"`
+	BillingEnabled           bool          `env:"BILLING_ENABLED,default=false"`
+	StripeSecretKey          string        `env:"STRIPE_SECRET_KEY"`
+	StripeWebhookSecret      string        `env:"STRIPE_WEBHOOK_SECRET"`
+	StripeMeterEventName     string        `env:"STRIPE_METER_EVENT_NAME"`
+	OTELExporterOTLPEndpoint string        `env:"OTEL_EXPORTER_OTLP_ENDPOINT"`
+	OTELExporterOTLPInsecure bool          `env:"OTEL_EXPORTER_OTLP_INSECURE,default=false"`
+	WorkerHealthAddr         string        `env:"WORKER_HEALTH_ADDR,default=:8081"`
+	TargetDatabaseURL        string        `env:"TARGET_DATABASE_URL"`
+	PolicyFile               string        `env:"POLICY_FILE"`
+	AgentUndoDBPath          string        `env:"AGENT_UNDO_DB_PATH"`
+	AgentUndoServerURL       string        `env:"AGENT_UNDO_SERVER_URL"`
+	AgentUndoAPIKey          string        `env:"AGENT_UNDO_API_KEY"`
+	Port                     string        `env:"PORT,default=8080"`
+	ReadTimeout              time.Duration `env:"READ_TIMEOUT,default=10s"`
+	WriteTimeout             time.Duration `env:"WRITE_TIMEOUT,default=10s"`
+	ShutdownTimeout          time.Duration `env:"SHUTDOWN_TIMEOUT,default=10s"`
+}
+
+// AuthDatabaseURL returns the configured auth database connection string,
+// falling back to DatabaseURL when AUTH_DATABASE_URL is unset.
+func (c *Config) AuthDatabaseURL() (string, error) {
+	return resolveDatabaseURL(c.AuthDBURL, c.DatabaseURL, "AUTH_DATABASE_URL")
 }
 
 // PolicyDatabaseURL returns the configured policy database connection string,
 // falling back to DatabaseURL when POLICY_DATABASE_URL is unset.
 func (c *Config) PolicyDatabaseURL() (string, error) {
-	if trimmed := strings.TrimSpace(c.PolicyDBURL); trimmed != "" {
-		return trimmed, nil
-	}
-
-	if trimmed := strings.TrimSpace(c.DatabaseURL); trimmed != "" {
-		return trimmed, nil
-	}
-
-	return "", errors.New("POLICY_DATABASE_URL or DATABASE_URL is required")
+	return resolveDatabaseURL(c.PolicyDBURL, c.DatabaseURL, "POLICY_DATABASE_URL")
 }
 
 // JournalDatabaseURL returns the configured journal database connection string,
 // falling back to DatabaseURL when JOURNAL_DATABASE_URL is unset.
 func (c *Config) JournalDatabaseURL() (string, error) {
-	if trimmed := strings.TrimSpace(c.JournalDBURL); trimmed != "" {
+	return resolveDatabaseURL(c.JournalDBURL, c.DatabaseURL, "JOURNAL_DATABASE_URL")
+}
+
+// NotificationDatabaseURL returns the configured notification database
+// connection string, falling back to DatabaseURL when NOTIFICATION_DATABASE_URL
+// is unset.
+func (c *Config) NotificationDatabaseURL() (string, error) {
+	return resolveDatabaseURL(c.NotificationDBURL, c.DatabaseURL, "NOTIFICATION_DATABASE_URL")
+}
+
+// BillingDatabaseURL returns the configured billing database connection string,
+// falling back to DatabaseURL when BILLING_DATABASE_URL is unset.
+func (c *Config) BillingDatabaseURL() (string, error) {
+	return resolveDatabaseURL(c.BillingDBURL, c.DatabaseURL, "BILLING_DATABASE_URL")
+}
+
+func resolveDatabaseURL(specific, fallback, envName string) (string, error) {
+	if trimmed := strings.TrimSpace(specific); trimmed != "" {
 		return trimmed, nil
 	}
 
-	if trimmed := strings.TrimSpace(c.DatabaseURL); trimmed != "" {
+	if trimmed := strings.TrimSpace(fallback); trimmed != "" {
 		return trimmed, nil
 	}
 
-	return "", errors.New("JOURNAL_DATABASE_URL or DATABASE_URL is required")
+	return "", fmt.Errorf("%s or DATABASE_URL is required", envName)
 }
 
 // CORSAllowedOriginsList returns the comma-separated CORS allowed origins,
@@ -145,12 +206,38 @@ func LoadStartupPolicy(path string) (*policy.Engine, error) {
 	return engine, nil
 }
 
+// AdapterOptions customizes REST and target adapter construction.
+type AdapterOptions struct {
+	RESTClient     *http.Client
+	SecretResolver adapter.SecretResolver
+	DisableEnvAuth bool
+}
+
 // NewAdapterRegistry constructs the connector adapter registry with REST,
 // filesystem, optional target PostgreSQL, and generic (fallback) adapters. The
 // returned cleanup function closes any target PostgreSQL connection pool.
 func NewAdapterRegistry(ctx context.Context, cfg policy.Config, targetDatabaseURL string) (*adapter.Registry, func(), error) {
+	return NewAdapterRegistryWithOptions(ctx, cfg, targetDatabaseURL, AdapterOptions{})
+}
+
+// NewAdapterRegistryWithOptions constructs the connector adapter registry with
+// custom REST HTTP transport, secret resolution, and env-auth restrictions.
+func NewAdapterRegistryWithOptions(
+	ctx context.Context,
+	cfg policy.Config,
+	targetDatabaseURL string,
+	opts AdapterOptions,
+) (*adapter.Registry, func(), error) {
+	restAdapter := adapter.NewREST(cfg.RESTAdapters, opts.RESTClient)
+	if opts.SecretResolver != nil {
+		restAdapter = restAdapter.WithSecretResolver(opts.SecretResolver)
+	}
+	if opts.DisableEnvAuth {
+		restAdapter = restAdapter.WithDisableEnvAuth(true)
+	}
+
 	adapters := []adapter.ConnectorAdapter{
-		adapter.NewREST(cfg.RESTAdapters, nil),
+		restAdapter,
 		adapter.NewFilesystem(cfg.Filesystem),
 	}
 

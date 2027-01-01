@@ -71,6 +71,12 @@ const (
 	// AuthServiceRevokeAPIKeyProcedure is the fully-qualified name of the AuthService's RevokeAPIKey
 	// RPC.
 	AuthServiceRevokeAPIKeyProcedure = "/auth.v1.AuthService/RevokeAPIKey"
+	// AuthServiceAuthenticateBearerProcedure is the fully-qualified name of the AuthService's
+	// AuthenticateBearer RPC.
+	AuthServiceAuthenticateBearerProcedure = "/auth.v1.AuthService/AuthenticateBearer"
+	// AuthServiceCountOrgMembersProcedure is the fully-qualified name of the AuthService's
+	// CountOrgMembers RPC.
+	AuthServiceCountOrgMembersProcedure = "/auth.v1.AuthService/CountOrgMembers"
 )
 
 // AuthServiceClient is a client for the auth.v1.AuthService service.
@@ -90,6 +96,10 @@ type AuthServiceClient interface {
 	CreateAPIKey(context.Context, *connect.Request[v1.CreateAPIKeyRequest]) (*connect.Response[v1.CreateAPIKeyResponse], error)
 	ListAPIKeys(context.Context, *connect.Request[v1.ListAPIKeysRequest]) (*connect.Response[v1.ListAPIKeysResponse], error)
 	RevokeAPIKey(context.Context, *connect.Request[v1.RevokeAPIKeyRequest]) (*connect.Response[v1.RevokeAPIKeyResponse], error)
+	// Internal-only RPCs protected by InternalAuthInterceptor and excluded from
+	// gateway DefaultRPCPolicies.
+	AuthenticateBearer(context.Context, *connect.Request[v1.AuthenticateBearerRequest]) (*connect.Response[v1.AuthenticateBearerResponse], error)
+	CountOrgMembers(context.Context, *connect.Request[v1.CountOrgMembersRequest]) (*connect.Response[v1.CountOrgMembersResponse], error)
 }
 
 // NewAuthServiceClient constructs a client for the auth.v1.AuthService service. By default, it uses
@@ -193,26 +203,40 @@ func NewAuthServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 			connect.WithSchema(authServiceMethods.ByName("RevokeAPIKey")),
 			connect.WithClientOptions(opts...),
 		),
+		authenticateBearer: connect.NewClient[v1.AuthenticateBearerRequest, v1.AuthenticateBearerResponse](
+			httpClient,
+			baseURL+AuthServiceAuthenticateBearerProcedure,
+			connect.WithSchema(authServiceMethods.ByName("AuthenticateBearer")),
+			connect.WithClientOptions(opts...),
+		),
+		countOrgMembers: connect.NewClient[v1.CountOrgMembersRequest, v1.CountOrgMembersResponse](
+			httpClient,
+			baseURL+AuthServiceCountOrgMembersProcedure,
+			connect.WithSchema(authServiceMethods.ByName("CountOrgMembers")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // authServiceClient implements AuthServiceClient.
 type authServiceClient struct {
-	register         *connect.Client[v1.RegisterRequest, v1.RegisterResponse]
-	login            *connect.Client[v1.LoginRequest, v1.LoginResponse]
-	refreshToken     *connect.Client[v1.RefreshTokenRequest, v1.RefreshTokenResponse]
-	logout           *connect.Client[v1.LogoutRequest, v1.LogoutResponse]
-	oAuthCallback    *connect.Client[v1.OAuthCallbackRequest, v1.OAuthCallbackResponse]
-	verifyEmail      *connect.Client[v1.VerifyEmailRequest, v1.VerifyEmailResponse]
-	createOrg        *connect.Client[v1.CreateOrgRequest, v1.CreateOrgResponse]
-	listOrgs         *connect.Client[v1.ListOrgsRequest, v1.ListOrgsResponse]
-	inviteMember     *connect.Client[v1.InviteMemberRequest, v1.InviteMemberResponse]
-	acceptInvitation *connect.Client[v1.AcceptInvitationRequest, v1.AcceptInvitationResponse]
-	updateMemberRole *connect.Client[v1.UpdateMemberRoleRequest, v1.UpdateMemberRoleResponse]
-	removeMember     *connect.Client[v1.RemoveMemberRequest, v1.RemoveMemberResponse]
-	createAPIKey     *connect.Client[v1.CreateAPIKeyRequest, v1.CreateAPIKeyResponse]
-	listAPIKeys      *connect.Client[v1.ListAPIKeysRequest, v1.ListAPIKeysResponse]
-	revokeAPIKey     *connect.Client[v1.RevokeAPIKeyRequest, v1.RevokeAPIKeyResponse]
+	register           *connect.Client[v1.RegisterRequest, v1.RegisterResponse]
+	login              *connect.Client[v1.LoginRequest, v1.LoginResponse]
+	refreshToken       *connect.Client[v1.RefreshTokenRequest, v1.RefreshTokenResponse]
+	logout             *connect.Client[v1.LogoutRequest, v1.LogoutResponse]
+	oAuthCallback      *connect.Client[v1.OAuthCallbackRequest, v1.OAuthCallbackResponse]
+	verifyEmail        *connect.Client[v1.VerifyEmailRequest, v1.VerifyEmailResponse]
+	createOrg          *connect.Client[v1.CreateOrgRequest, v1.CreateOrgResponse]
+	listOrgs           *connect.Client[v1.ListOrgsRequest, v1.ListOrgsResponse]
+	inviteMember       *connect.Client[v1.InviteMemberRequest, v1.InviteMemberResponse]
+	acceptInvitation   *connect.Client[v1.AcceptInvitationRequest, v1.AcceptInvitationResponse]
+	updateMemberRole   *connect.Client[v1.UpdateMemberRoleRequest, v1.UpdateMemberRoleResponse]
+	removeMember       *connect.Client[v1.RemoveMemberRequest, v1.RemoveMemberResponse]
+	createAPIKey       *connect.Client[v1.CreateAPIKeyRequest, v1.CreateAPIKeyResponse]
+	listAPIKeys        *connect.Client[v1.ListAPIKeysRequest, v1.ListAPIKeysResponse]
+	revokeAPIKey       *connect.Client[v1.RevokeAPIKeyRequest, v1.RevokeAPIKeyResponse]
+	authenticateBearer *connect.Client[v1.AuthenticateBearerRequest, v1.AuthenticateBearerResponse]
+	countOrgMembers    *connect.Client[v1.CountOrgMembersRequest, v1.CountOrgMembersResponse]
 }
 
 // Register calls auth.v1.AuthService.Register.
@@ -290,6 +314,16 @@ func (c *authServiceClient) RevokeAPIKey(ctx context.Context, req *connect.Reque
 	return c.revokeAPIKey.CallUnary(ctx, req)
 }
 
+// AuthenticateBearer calls auth.v1.AuthService.AuthenticateBearer.
+func (c *authServiceClient) AuthenticateBearer(ctx context.Context, req *connect.Request[v1.AuthenticateBearerRequest]) (*connect.Response[v1.AuthenticateBearerResponse], error) {
+	return c.authenticateBearer.CallUnary(ctx, req)
+}
+
+// CountOrgMembers calls auth.v1.AuthService.CountOrgMembers.
+func (c *authServiceClient) CountOrgMembers(ctx context.Context, req *connect.Request[v1.CountOrgMembersRequest]) (*connect.Response[v1.CountOrgMembersResponse], error) {
+	return c.countOrgMembers.CallUnary(ctx, req)
+}
+
 // AuthServiceHandler is an implementation of the auth.v1.AuthService service.
 type AuthServiceHandler interface {
 	Register(context.Context, *connect.Request[v1.RegisterRequest]) (*connect.Response[v1.RegisterResponse], error)
@@ -307,6 +341,10 @@ type AuthServiceHandler interface {
 	CreateAPIKey(context.Context, *connect.Request[v1.CreateAPIKeyRequest]) (*connect.Response[v1.CreateAPIKeyResponse], error)
 	ListAPIKeys(context.Context, *connect.Request[v1.ListAPIKeysRequest]) (*connect.Response[v1.ListAPIKeysResponse], error)
 	RevokeAPIKey(context.Context, *connect.Request[v1.RevokeAPIKeyRequest]) (*connect.Response[v1.RevokeAPIKeyResponse], error)
+	// Internal-only RPCs protected by InternalAuthInterceptor and excluded from
+	// gateway DefaultRPCPolicies.
+	AuthenticateBearer(context.Context, *connect.Request[v1.AuthenticateBearerRequest]) (*connect.Response[v1.AuthenticateBearerResponse], error)
+	CountOrgMembers(context.Context, *connect.Request[v1.CountOrgMembersRequest]) (*connect.Response[v1.CountOrgMembersResponse], error)
 }
 
 // NewAuthServiceHandler builds an HTTP handler from the service implementation. It returns the path
@@ -406,6 +444,18 @@ func NewAuthServiceHandler(svc AuthServiceHandler, opts ...connect.HandlerOption
 		connect.WithSchema(authServiceMethods.ByName("RevokeAPIKey")),
 		connect.WithHandlerOptions(opts...),
 	)
+	authServiceAuthenticateBearerHandler := connect.NewUnaryHandler(
+		AuthServiceAuthenticateBearerProcedure,
+		svc.AuthenticateBearer,
+		connect.WithSchema(authServiceMethods.ByName("AuthenticateBearer")),
+		connect.WithHandlerOptions(opts...),
+	)
+	authServiceCountOrgMembersHandler := connect.NewUnaryHandler(
+		AuthServiceCountOrgMembersProcedure,
+		svc.CountOrgMembers,
+		connect.WithSchema(authServiceMethods.ByName("CountOrgMembers")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/auth.v1.AuthService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case AuthServiceRegisterProcedure:
@@ -438,6 +488,10 @@ func NewAuthServiceHandler(svc AuthServiceHandler, opts ...connect.HandlerOption
 			authServiceListAPIKeysHandler.ServeHTTP(w, r)
 		case AuthServiceRevokeAPIKeyProcedure:
 			authServiceRevokeAPIKeyHandler.ServeHTTP(w, r)
+		case AuthServiceAuthenticateBearerProcedure:
+			authServiceAuthenticateBearerHandler.ServeHTTP(w, r)
+		case AuthServiceCountOrgMembersProcedure:
+			authServiceCountOrgMembersHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -505,4 +559,12 @@ func (UnimplementedAuthServiceHandler) ListAPIKeys(context.Context, *connect.Req
 
 func (UnimplementedAuthServiceHandler) RevokeAPIKey(context.Context, *connect.Request[v1.RevokeAPIKeyRequest]) (*connect.Response[v1.RevokeAPIKeyResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("auth.v1.AuthService.RevokeAPIKey is not implemented"))
+}
+
+func (UnimplementedAuthServiceHandler) AuthenticateBearer(context.Context, *connect.Request[v1.AuthenticateBearerRequest]) (*connect.Response[v1.AuthenticateBearerResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("auth.v1.AuthService.AuthenticateBearer is not implemented"))
+}
+
+func (UnimplementedAuthServiceHandler) CountOrgMembers(context.Context, *connect.Request[v1.CountOrgMembersRequest]) (*connect.Response[v1.CountOrgMembersResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("auth.v1.AuthService.CountOrgMembers is not implemented"))
 }

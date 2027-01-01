@@ -47,6 +47,15 @@ const (
 	// BillingServiceCreateBillingPortalSessionProcedure is the fully-qualified name of the
 	// BillingService's CreateBillingPortalSession RPC.
 	BillingServiceCreateBillingPortalSessionProcedure = "/billing.v1.BillingService/CreateBillingPortalSession"
+	// BillingServiceCheckStartRunProcedure is the fully-qualified name of the BillingService's
+	// CheckStartRun RPC.
+	BillingServiceCheckStartRunProcedure = "/billing.v1.BillingService/CheckStartRun"
+	// BillingServiceCheckAddMemberProcedure is the fully-qualified name of the BillingService's
+	// CheckAddMember RPC.
+	BillingServiceCheckAddMemberProcedure = "/billing.v1.BillingService/CheckAddMember"
+	// BillingServiceGetRetentionDaysProcedure is the fully-qualified name of the BillingService's
+	// GetRetentionDays RPC.
+	BillingServiceGetRetentionDaysProcedure = "/billing.v1.BillingService/GetRetentionDays"
 )
 
 // BillingServiceClient is a client for the billing.v1.BillingService service.
@@ -56,6 +65,11 @@ type BillingServiceClient interface {
 	GetUsage(context.Context, *connect.Request[v1.GetUsageRequest]) (*connect.Response[v1.GetUsageResponse], error)
 	CreateCheckoutSession(context.Context, *connect.Request[v1.CreateCheckoutSessionRequest]) (*connect.Response[v1.CreateCheckoutSessionResponse], error)
 	CreateBillingPortalSession(context.Context, *connect.Request[v1.CreateBillingPortalSessionRequest]) (*connect.Response[v1.CreateBillingPortalSessionResponse], error)
+	// Internal-only RPCs protected by InternalAuthInterceptor and excluded from
+	// gateway DefaultRPCPolicies.
+	CheckStartRun(context.Context, *connect.Request[v1.CheckStartRunRequest]) (*connect.Response[v1.CheckStartRunResponse], error)
+	CheckAddMember(context.Context, *connect.Request[v1.CheckAddMemberRequest]) (*connect.Response[v1.CheckAddMemberResponse], error)
+	GetRetentionDays(context.Context, *connect.Request[v1.GetRetentionDaysRequest]) (*connect.Response[v1.GetRetentionDaysResponse], error)
 }
 
 // NewBillingServiceClient constructs a client for the billing.v1.BillingService service. By
@@ -99,6 +113,24 @@ func NewBillingServiceClient(httpClient connect.HTTPClient, baseURL string, opts
 			connect.WithSchema(billingServiceMethods.ByName("CreateBillingPortalSession")),
 			connect.WithClientOptions(opts...),
 		),
+		checkStartRun: connect.NewClient[v1.CheckStartRunRequest, v1.CheckStartRunResponse](
+			httpClient,
+			baseURL+BillingServiceCheckStartRunProcedure,
+			connect.WithSchema(billingServiceMethods.ByName("CheckStartRun")),
+			connect.WithClientOptions(opts...),
+		),
+		checkAddMember: connect.NewClient[v1.CheckAddMemberRequest, v1.CheckAddMemberResponse](
+			httpClient,
+			baseURL+BillingServiceCheckAddMemberProcedure,
+			connect.WithSchema(billingServiceMethods.ByName("CheckAddMember")),
+			connect.WithClientOptions(opts...),
+		),
+		getRetentionDays: connect.NewClient[v1.GetRetentionDaysRequest, v1.GetRetentionDaysResponse](
+			httpClient,
+			baseURL+BillingServiceGetRetentionDaysProcedure,
+			connect.WithSchema(billingServiceMethods.ByName("GetRetentionDays")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -109,6 +141,9 @@ type billingServiceClient struct {
 	getUsage                   *connect.Client[v1.GetUsageRequest, v1.GetUsageResponse]
 	createCheckoutSession      *connect.Client[v1.CreateCheckoutSessionRequest, v1.CreateCheckoutSessionResponse]
 	createBillingPortalSession *connect.Client[v1.CreateBillingPortalSessionRequest, v1.CreateBillingPortalSessionResponse]
+	checkStartRun              *connect.Client[v1.CheckStartRunRequest, v1.CheckStartRunResponse]
+	checkAddMember             *connect.Client[v1.CheckAddMemberRequest, v1.CheckAddMemberResponse]
+	getRetentionDays           *connect.Client[v1.GetRetentionDaysRequest, v1.GetRetentionDaysResponse]
 }
 
 // GetSubscription calls billing.v1.BillingService.GetSubscription.
@@ -136,6 +171,21 @@ func (c *billingServiceClient) CreateBillingPortalSession(ctx context.Context, r
 	return c.createBillingPortalSession.CallUnary(ctx, req)
 }
 
+// CheckStartRun calls billing.v1.BillingService.CheckStartRun.
+func (c *billingServiceClient) CheckStartRun(ctx context.Context, req *connect.Request[v1.CheckStartRunRequest]) (*connect.Response[v1.CheckStartRunResponse], error) {
+	return c.checkStartRun.CallUnary(ctx, req)
+}
+
+// CheckAddMember calls billing.v1.BillingService.CheckAddMember.
+func (c *billingServiceClient) CheckAddMember(ctx context.Context, req *connect.Request[v1.CheckAddMemberRequest]) (*connect.Response[v1.CheckAddMemberResponse], error) {
+	return c.checkAddMember.CallUnary(ctx, req)
+}
+
+// GetRetentionDays calls billing.v1.BillingService.GetRetentionDays.
+func (c *billingServiceClient) GetRetentionDays(ctx context.Context, req *connect.Request[v1.GetRetentionDaysRequest]) (*connect.Response[v1.GetRetentionDaysResponse], error) {
+	return c.getRetentionDays.CallUnary(ctx, req)
+}
+
 // BillingServiceHandler is an implementation of the billing.v1.BillingService service.
 type BillingServiceHandler interface {
 	GetSubscription(context.Context, *connect.Request[v1.GetSubscriptionRequest]) (*connect.Response[v1.GetSubscriptionResponse], error)
@@ -143,6 +193,11 @@ type BillingServiceHandler interface {
 	GetUsage(context.Context, *connect.Request[v1.GetUsageRequest]) (*connect.Response[v1.GetUsageResponse], error)
 	CreateCheckoutSession(context.Context, *connect.Request[v1.CreateCheckoutSessionRequest]) (*connect.Response[v1.CreateCheckoutSessionResponse], error)
 	CreateBillingPortalSession(context.Context, *connect.Request[v1.CreateBillingPortalSessionRequest]) (*connect.Response[v1.CreateBillingPortalSessionResponse], error)
+	// Internal-only RPCs protected by InternalAuthInterceptor and excluded from
+	// gateway DefaultRPCPolicies.
+	CheckStartRun(context.Context, *connect.Request[v1.CheckStartRunRequest]) (*connect.Response[v1.CheckStartRunResponse], error)
+	CheckAddMember(context.Context, *connect.Request[v1.CheckAddMemberRequest]) (*connect.Response[v1.CheckAddMemberResponse], error)
+	GetRetentionDays(context.Context, *connect.Request[v1.GetRetentionDaysRequest]) (*connect.Response[v1.GetRetentionDaysResponse], error)
 }
 
 // NewBillingServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -182,6 +237,24 @@ func NewBillingServiceHandler(svc BillingServiceHandler, opts ...connect.Handler
 		connect.WithSchema(billingServiceMethods.ByName("CreateBillingPortalSession")),
 		connect.WithHandlerOptions(opts...),
 	)
+	billingServiceCheckStartRunHandler := connect.NewUnaryHandler(
+		BillingServiceCheckStartRunProcedure,
+		svc.CheckStartRun,
+		connect.WithSchema(billingServiceMethods.ByName("CheckStartRun")),
+		connect.WithHandlerOptions(opts...),
+	)
+	billingServiceCheckAddMemberHandler := connect.NewUnaryHandler(
+		BillingServiceCheckAddMemberProcedure,
+		svc.CheckAddMember,
+		connect.WithSchema(billingServiceMethods.ByName("CheckAddMember")),
+		connect.WithHandlerOptions(opts...),
+	)
+	billingServiceGetRetentionDaysHandler := connect.NewUnaryHandler(
+		BillingServiceGetRetentionDaysProcedure,
+		svc.GetRetentionDays,
+		connect.WithSchema(billingServiceMethods.ByName("GetRetentionDays")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/billing.v1.BillingService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case BillingServiceGetSubscriptionProcedure:
@@ -194,6 +267,12 @@ func NewBillingServiceHandler(svc BillingServiceHandler, opts ...connect.Handler
 			billingServiceCreateCheckoutSessionHandler.ServeHTTP(w, r)
 		case BillingServiceCreateBillingPortalSessionProcedure:
 			billingServiceCreateBillingPortalSessionHandler.ServeHTTP(w, r)
+		case BillingServiceCheckStartRunProcedure:
+			billingServiceCheckStartRunHandler.ServeHTTP(w, r)
+		case BillingServiceCheckAddMemberProcedure:
+			billingServiceCheckAddMemberHandler.ServeHTTP(w, r)
+		case BillingServiceGetRetentionDaysProcedure:
+			billingServiceGetRetentionDaysHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -221,4 +300,16 @@ func (UnimplementedBillingServiceHandler) CreateCheckoutSession(context.Context,
 
 func (UnimplementedBillingServiceHandler) CreateBillingPortalSession(context.Context, *connect.Request[v1.CreateBillingPortalSessionRequest]) (*connect.Response[v1.CreateBillingPortalSessionResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("billing.v1.BillingService.CreateBillingPortalSession is not implemented"))
+}
+
+func (UnimplementedBillingServiceHandler) CheckStartRun(context.Context, *connect.Request[v1.CheckStartRunRequest]) (*connect.Response[v1.CheckStartRunResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("billing.v1.BillingService.CheckStartRun is not implemented"))
+}
+
+func (UnimplementedBillingServiceHandler) CheckAddMember(context.Context, *connect.Request[v1.CheckAddMemberRequest]) (*connect.Response[v1.CheckAddMemberResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("billing.v1.BillingService.CheckAddMember is not implemented"))
+}
+
+func (UnimplementedBillingServiceHandler) GetRetentionDays(context.Context, *connect.Request[v1.GetRetentionDaysRequest]) (*connect.Response[v1.GetRetentionDaysResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("billing.v1.BillingService.GetRetentionDays is not implemented"))
 }

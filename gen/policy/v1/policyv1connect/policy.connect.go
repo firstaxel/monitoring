@@ -44,6 +44,9 @@ const (
 	// PolicyServiceListPolicyVersionsProcedure is the fully-qualified name of the PolicyService's
 	// ListPolicyVersions RPC.
 	PolicyServiceListPolicyVersionsProcedure = "/policy.v1.PolicyService/ListPolicyVersions"
+	// PolicyServiceResolveConnectorSecretProcedure is the fully-qualified name of the PolicyService's
+	// ResolveConnectorSecret RPC.
+	PolicyServiceResolveConnectorSecretProcedure = "/policy.v1.PolicyService/ResolveConnectorSecret"
 )
 
 // PolicyServiceClient is a client for the policy.v1.PolicyService service.
@@ -52,6 +55,9 @@ type PolicyServiceClient interface {
 	UpdatePolicy(context.Context, *connect.Request[v1.UpdatePolicyRequest]) (*connect.Response[v1.UpdatePolicyResponse], error)
 	TestPolicy(context.Context, *connect.Request[v1.TestPolicyRequest]) (*connect.Response[v1.TestPolicyResponse], error)
 	ListPolicyVersions(context.Context, *connect.Request[v1.ListPolicyVersionsRequest]) (*connect.Response[v1.ListPolicyVersionsResponse], error)
+	// Internal-only RPC protected by InternalAuthInterceptor and excluded from
+	// gateway DefaultRPCPolicies.
+	ResolveConnectorSecret(context.Context, *connect.Request[v1.ResolveConnectorSecretRequest]) (*connect.Response[v1.ResolveConnectorSecretResponse], error)
 }
 
 // NewPolicyServiceClient constructs a client for the policy.v1.PolicyService service. By default,
@@ -89,15 +95,22 @@ func NewPolicyServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 			connect.WithSchema(policyServiceMethods.ByName("ListPolicyVersions")),
 			connect.WithClientOptions(opts...),
 		),
+		resolveConnectorSecret: connect.NewClient[v1.ResolveConnectorSecretRequest, v1.ResolveConnectorSecretResponse](
+			httpClient,
+			baseURL+PolicyServiceResolveConnectorSecretProcedure,
+			connect.WithSchema(policyServiceMethods.ByName("ResolveConnectorSecret")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // policyServiceClient implements PolicyServiceClient.
 type policyServiceClient struct {
-	getPolicy          *connect.Client[v1.GetPolicyRequest, v1.GetPolicyResponse]
-	updatePolicy       *connect.Client[v1.UpdatePolicyRequest, v1.UpdatePolicyResponse]
-	testPolicy         *connect.Client[v1.TestPolicyRequest, v1.TestPolicyResponse]
-	listPolicyVersions *connect.Client[v1.ListPolicyVersionsRequest, v1.ListPolicyVersionsResponse]
+	getPolicy              *connect.Client[v1.GetPolicyRequest, v1.GetPolicyResponse]
+	updatePolicy           *connect.Client[v1.UpdatePolicyRequest, v1.UpdatePolicyResponse]
+	testPolicy             *connect.Client[v1.TestPolicyRequest, v1.TestPolicyResponse]
+	listPolicyVersions     *connect.Client[v1.ListPolicyVersionsRequest, v1.ListPolicyVersionsResponse]
+	resolveConnectorSecret *connect.Client[v1.ResolveConnectorSecretRequest, v1.ResolveConnectorSecretResponse]
 }
 
 // GetPolicy calls policy.v1.PolicyService.GetPolicy.
@@ -120,12 +133,20 @@ func (c *policyServiceClient) ListPolicyVersions(ctx context.Context, req *conne
 	return c.listPolicyVersions.CallUnary(ctx, req)
 }
 
+// ResolveConnectorSecret calls policy.v1.PolicyService.ResolveConnectorSecret.
+func (c *policyServiceClient) ResolveConnectorSecret(ctx context.Context, req *connect.Request[v1.ResolveConnectorSecretRequest]) (*connect.Response[v1.ResolveConnectorSecretResponse], error) {
+	return c.resolveConnectorSecret.CallUnary(ctx, req)
+}
+
 // PolicyServiceHandler is an implementation of the policy.v1.PolicyService service.
 type PolicyServiceHandler interface {
 	GetPolicy(context.Context, *connect.Request[v1.GetPolicyRequest]) (*connect.Response[v1.GetPolicyResponse], error)
 	UpdatePolicy(context.Context, *connect.Request[v1.UpdatePolicyRequest]) (*connect.Response[v1.UpdatePolicyResponse], error)
 	TestPolicy(context.Context, *connect.Request[v1.TestPolicyRequest]) (*connect.Response[v1.TestPolicyResponse], error)
 	ListPolicyVersions(context.Context, *connect.Request[v1.ListPolicyVersionsRequest]) (*connect.Response[v1.ListPolicyVersionsResponse], error)
+	// Internal-only RPC protected by InternalAuthInterceptor and excluded from
+	// gateway DefaultRPCPolicies.
+	ResolveConnectorSecret(context.Context, *connect.Request[v1.ResolveConnectorSecretRequest]) (*connect.Response[v1.ResolveConnectorSecretResponse], error)
 }
 
 // NewPolicyServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -159,6 +180,12 @@ func NewPolicyServiceHandler(svc PolicyServiceHandler, opts ...connect.HandlerOp
 		connect.WithSchema(policyServiceMethods.ByName("ListPolicyVersions")),
 		connect.WithHandlerOptions(opts...),
 	)
+	policyServiceResolveConnectorSecretHandler := connect.NewUnaryHandler(
+		PolicyServiceResolveConnectorSecretProcedure,
+		svc.ResolveConnectorSecret,
+		connect.WithSchema(policyServiceMethods.ByName("ResolveConnectorSecret")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/policy.v1.PolicyService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case PolicyServiceGetPolicyProcedure:
@@ -169,6 +196,8 @@ func NewPolicyServiceHandler(svc PolicyServiceHandler, opts ...connect.HandlerOp
 			policyServiceTestPolicyHandler.ServeHTTP(w, r)
 		case PolicyServiceListPolicyVersionsProcedure:
 			policyServiceListPolicyVersionsHandler.ServeHTTP(w, r)
+		case PolicyServiceResolveConnectorSecretProcedure:
+			policyServiceResolveConnectorSecretHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -192,4 +221,8 @@ func (UnimplementedPolicyServiceHandler) TestPolicy(context.Context, *connect.Re
 
 func (UnimplementedPolicyServiceHandler) ListPolicyVersions(context.Context, *connect.Request[v1.ListPolicyVersionsRequest]) (*connect.Response[v1.ListPolicyVersionsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("policy.v1.PolicyService.ListPolicyVersions is not implemented"))
+}
+
+func (UnimplementedPolicyServiceHandler) ResolveConnectorSecret(context.Context, *connect.Request[v1.ResolveConnectorSecretRequest]) (*connect.Response[v1.ResolveConnectorSecretResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("policy.v1.PolicyService.ResolveConnectorSecret is not implemented"))
 }
