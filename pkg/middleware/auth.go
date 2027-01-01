@@ -523,7 +523,7 @@ func connectCodeFromStatus(status int) connect.Code {
 
 // DefaultRPCPolicies returns a fresh copy of the default per-procedure RBAC and
 // API key scope table covering AuthService, PolicyService, RunService,
-// NotificationService, and BillingService.
+// IngestService, NotificationService, and BillingService.
 func DefaultRPCPolicies() map[string]RPCPolicy {
 	auditorRoles := []string{RoleAuditor, RoleDeveloper, RoleAdmin, RoleOwner}
 	developerRoles := []string{RoleDeveloper, RoleAdmin, RoleOwner}
@@ -569,6 +569,15 @@ func DefaultRPCPolicies() map[string]RPCPolicy {
 		"/journal.v1.RunService/ListAdapters":      {Access: AccessOrg, AllowedRoles: auditorRoles, RequiredScopes: []string{ScopeRunsRead}},
 		"/journal.v1.RunService/RollbackRun":       {Access: AccessOrg, AllowedRoles: developerRoles, RequiredScopes: []string{ScopeRunsRollback}},
 		"/journal.v1.RunService/RollbackToSeq":     {Access: AccessOrg, AllowedRoles: developerRoles, RequiredScopes: []string{ScopeRunsRollback}},
+
+		// IngestService RPCs.
+		"/ingest.v1.IngestService/GetEffectivePolicy": {Access: AccessOrg, AllowedRoles: developerRoles, RequiredScopes: []string{ScopeProxyWrite}},
+		"/ingest.v1.IngestService/StartRun":           {Access: AccessOrg, AllowedRoles: developerRoles, RequiredScopes: []string{ScopeProxyWrite}},
+		"/ingest.v1.IngestService/RecordAction":       {Access: AccessOrg, AllowedRoles: developerRoles, RequiredScopes: []string{ScopeProxyWrite}},
+		"/ingest.v1.IngestService/CompleteRun":        {Access: AccessOrg, AllowedRoles: developerRoles, RequiredScopes: []string{ScopeProxyWrite}},
+		"/ingest.v1.IngestService/BeginRollback":      {Access: AccessOrg, AllowedRoles: developerRoles, RequiredScopes: []string{ScopeRunsRollback}},
+		"/ingest.v1.IngestService/ReportRollbackStep": {Access: AccessOrg, AllowedRoles: developerRoles, RequiredScopes: []string{ScopeRunsRollback}},
+		"/ingest.v1.IngestService/FinishRollback":     {Access: AccessOrg, AllowedRoles: developerRoles, RequiredScopes: []string{ScopeRunsRollback}},
 
 		// NotificationService RPCs (mounted in later wave).
 		"/notification.v1.NotificationService/ListChannels":         {Access: AccessOrg, AllowedRoles: auditorRoles, RequiredScopes: []string{ScopeNotificationsRead}},

@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	null "github.com/aarondl/null/v9"
+
 	"github.com/firstaxel/monitoring/pkg/adapter"
 	"github.com/firstaxel/monitoring/pkg/db"
 	journalsqlc "github.com/firstaxel/monitoring/pkg/db/journal/sqlc"
@@ -114,6 +116,29 @@ type RunEvent struct {
 	OccurredAt time.Time
 }
 
+// RunQuotaEnforcer optionally checks whether an organization may start a new
+// monitored run. It is intentionally invoked only in StartRun so already-
+// executed tool actions and rollbacks are never blocked by quota.
+type RunQuotaEnforcer interface {
+	CheckStartRun(ctx context.Context, orgID string) error
+}
+
+// RecordRemoteActionRequest contains the inputs for persisting an action
+// intercepted on a remote agent-undo proxy client.
+type RecordRemoteActionRequest struct {
+	TenantID        string
+	RunID           string
+	ToolName        string
+	AdapterName     string
+	Classification  string
+	ArgumentsJSON   json.RawMessage
+	BeforeStateJSON json.RawMessage
+	AfterStateJSON  json.RawMessage
+	InversePlanJSON json.RawMessage
+	Status          string
+	ErrorMessage    *string
+}
+
 // JournalService owns run lifecycle, action interception, rollback execution,
 // live WatchRun subscriptions, and journal queries backed exclusively by
 // journal_db.
@@ -124,6 +149,13 @@ type JournalService struct {
 	notifier                   runEventNotifier
 	instanceID                 string
 	disableServerLocalAdapters atomic.Bool
+
+	quotaMu       sync.RWMutex
+	quotaEnforcer RunQuotaEnforcer
+
+	leaseMu          sync.Mutex
+	rollbackLeases   map[string]*rollbackLease
+	rollbackLeaseTTL time.Duration
 
 	subMu          sync.RWMutex
 	subscribers    map[string]map[chan RunEvent]struct{}
@@ -144,6 +176,26 @@ func WithDisableServerLocalAdapters(disabled bool) JournalOption {
 	}
 }
 
+// WithQuotaEnforcer installs an optional RunQuotaEnforcer checked only in
+// StartRun before creating a new run.
+func WithQuotaEnforcer(enforcer RunQuotaEnforcer) JournalOption {
+	return func(s *JournalService) {
+		s.quotaMu.Lock()
+		s.quotaEnforcer = enforcer
+		s.quotaMu.Unlock()
+	}
+}
+
+// WithRollbackLeaseTTL configures the inactivity TTL for remote rollback leases.
+// Non-positive values keep the default TTL (5 minutes).
+func WithRollbackLeaseTTL(ttl time.Duration) JournalOption {
+	return func(s *JournalService) {
+		if ttl > 0 {
+			s.rollbackLeaseTTL = ttl
+		}
+	}
+}
+
 // NewJournalService creates a JournalService backed by repo, policies, and adapters.
 func NewJournalService(repo JournalRepository, policies PolicyProvider, adapters *adapter.Registry, opts ...JournalOption) *JournalService {
 	var notifier runEventNotifier
@@ -159,12 +211,14 @@ func NewJournalService(repo JournalRepository, policies PolicyProvider, adapters
 	}
 
 	svc := &JournalService{
-		repo:        repo,
-		policies:    policies,
-		adapters:    adapters,
-		notifier:    notifier,
-		instanceID:  instanceID,
-		subscribers: make(map[string]map[chan RunEvent]struct{}),
+		repo:             repo,
+		policies:         policies,
+		adapters:         adapters,
+		notifier:         notifier,
+		instanceID:       instanceID,
+		rollbackLeases:   make(map[string]*rollbackLease),
+		rollbackLeaseTTL: defaultRollbackLeaseTTL,
+		subscribers:      make(map[string]map[chan RunEvent]struct{}),
 	}
 
 	for _, opt := range opts {
@@ -182,10 +236,34 @@ func (s *JournalService) SetAllowServerLocalAdapters(allow bool) {
 	s.disableServerLocalAdapters.Store(!allow)
 }
 
+// SetQuotaEnforcer sets or clears the optional RunQuotaEnforcer checked in
+// StartRun.
+func (s *JournalService) SetQuotaEnforcer(enforcer RunQuotaEnforcer) {
+	s.quotaMu.Lock()
+	s.quotaEnforcer = enforcer
+	s.quotaMu.Unlock()
+}
+
+func (s *JournalService) checkStartRunQuota(ctx context.Context, orgID string) error {
+	s.quotaMu.RLock()
+	enforcer := s.quotaEnforcer
+	s.quotaMu.RUnlock()
+
+	if enforcer == nil {
+		return nil
+	}
+
+	return enforcer.CheckStartRun(ctx, orgID)
+}
+
 // StartRun creates a new ACTIVE run in journal_db and publishes its creation event.
 func (s *JournalService) StartRun(ctx context.Context, req StartRunRequest) (Run, error) {
 	tid, err := parseUUID("tenant_id", req.TenantID)
 	if err != nil {
+		return Run{}, err
+	}
+
+	if err := s.checkStartRunQuota(ctx, formatUUID(tid)); err != nil {
 		return Run{}, err
 	}
 
@@ -222,6 +300,100 @@ func (s *JournalService) StartRun(ctx context.Context, req StartRunRequest) (Run
 	)
 
 	return run, nil
+}
+
+// RecordRemoteAction verifies run ownership, atomically assigns seq_num,
+// persists an action reported by a remote agent-undo proxy client, and
+// publishes a WatchRun action event. Quota is intentionally never checked here
+// so mutations that already executed downstream are always recorded.
+func (s *JournalService) RecordRemoteAction(ctx context.Context, req RecordRemoteActionRequest) (Action, error) {
+	tid, err := parseUUID("tenant_id", req.TenantID)
+	if err != nil {
+		return Action{}, err
+	}
+
+	rid, err := parseUUID("run_id", req.RunID)
+	if err != nil {
+		return Action{}, err
+	}
+
+	toolName := strings.TrimSpace(req.ToolName)
+	if toolName == "" {
+		return Action{}, validationError("tool_name is required")
+	}
+
+	adapterName := strings.TrimSpace(req.AdapterName)
+	if adapterName == "" {
+		return Action{}, validationError("adapter_name is required")
+	}
+
+	classification := policy.Classification(strings.ToUpper(strings.TrimSpace(req.Classification)))
+	if !classification.Valid() {
+		return Action{}, validationError(fmt.Sprintf("invalid classification %q", req.Classification))
+	}
+
+	status := strings.ToUpper(strings.TrimSpace(req.Status))
+	if !isValidActionStatus(status) {
+		return Action{}, validationError(fmt.Sprintf("invalid action status %q", req.Status))
+	}
+
+	args, err := normalizeJSONArgs(req.ArgumentsJSON)
+	if err != nil {
+		return Action{}, err
+	}
+
+	if _, err := s.repo.GetRun(ctx, journalsqlc.GetRunParams{
+		ID:       rid,
+		TenantID: tid,
+	}); err != nil {
+		if db.IsNotFound(err) {
+			return Action{}, notFoundError("run not found")
+		}
+
+		return Action{}, fmt.Errorf("verify run for remote action: %w", err)
+	}
+
+	saveCtx, cancel := persistContext(ctx)
+	defer cancel()
+
+	var errMsg null.String
+	if req.ErrorMessage != nil {
+		errMsg = null.StringFrom(*req.ErrorMessage)
+	}
+
+	action, err := s.persistAction(saveCtx, actionRecordParams{
+		runID:           rid,
+		toolName:        toolName,
+		adapterName:     adapterName,
+		classification:  classification,
+		argumentsJSON:   args,
+		beforeStateJSON: sanitizeOptionalJSON(req.BeforeStateJSON),
+		afterStateJSON:  sanitizeOptionalJSON(req.AfterStateJSON),
+		inversePlanJSON: sanitizeOptionalJSON(req.InversePlanJSON),
+		status:          status,
+		errorMessage:    errMsg,
+	})
+	if err != nil {
+		return Action{}, err
+	}
+
+	s.publishAction(saveCtx, action)
+
+	return action, nil
+}
+
+func isValidActionStatus(status string) bool {
+	switch status {
+	case ActionStatusExecuted,
+		ActionStatusBlocked,
+		ActionStatusDryRun,
+		ActionStatusFailed,
+		ActionStatusRolledBack,
+		ActionStatusRollbackFailed:
+		return true
+	default:
+		return false
+	}
 }
 
 // CompleteRun transitions an ACTIVE run to COMPLETED. Runs that have already
