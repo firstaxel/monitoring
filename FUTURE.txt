@@ -1,0 +1,526 @@
+To turn the local open-source CLI into a **paid SaaS**, you have to shift from solving a *solo developer's local problem* to solving a **team's production problem**. Developers won't pay monthly for a local SQLite file, but engineering managers and CTOs will happily pay $99–$500+/month the moment they put an AI agent in front of live customer data.
+
+Here is the exact breakdown of what makes the **SaaS MVP** sellable today, followed by the **multi-year roadmap** to scale it into a $1B+ unicorn.
+
+---
+
+## Part 1: What the SaaS MVP Must Have (Months 1–3)
+
+Keep the local CLI free and open source as your marketing engine. Your **paid SaaS MVP** is the **Hosted Cloud Control Plane** that teams connect their production agents to via an API key.
+
+To charge $49–$199/month on Day 1, the SaaS MVP needs only **6 core features**:
+
+1. **Hosted Cloud Journal (Multi-Tenant PostgreSQL)**
+* Instead of storing snapshots on a developer's laptop in SQLite, agents running on production servers (AWS, Vercel, Railway) stream action logs and pre-execution snapshots to your cloud dashboard.
+* Teams get a shared URL to inspect every agent run across staging and production, with 30-to-90-day retention.
+
+
+2. **Remote HTTP / Streamable MCP Gateway**
+* Production agents don't run over local `stdio`—they run over HTTP. Your SaaS provides a hosted proxy endpoint (or lightweight SDK middleware for TypeScript/Python) authenticated with an org API key.
+
+
+3. **Human-in-the-Loop Approval Gates (The #1 Paid Trigger)**
+* When an agent attempts an `IRREVERSIBLE` or high-impact write (e.g., *delete > 5 records*, *issue refund > $100*, *send external email*), the proxy **pauses execution** and sends a **Slack or Email alert** with the exact diff and `[Approve]` / `[Reject]` buttons.
+* Once a human clicks Approve, the agent resumes seamlessly.
+
+
+4. **Centralized Policy & Blast-Radius Rules**
+* A clean UI where a team lead sets rules once (e.g., *"Max 20 updates per agent run,"* *"Block all DELETEs on `users` table"*) and every connected agent enforces them immediately—no editing local config files.
+
+
+5. **1-Click Cloud Rollback (with Basic Conflict Check)**
+* Any authorized team member can open a run in the web dashboard, inspect the red/green JSON diffs, and click **"Rollback Run"** to execute reverse-chronological undo against the live API/database.
+
+
+6. **Team Auth & Stripe Billing**
+* Multi-user workspaces (Clerk/Auth.js), role permissions (Viewer vs. Approver/Admin), and usage-based Stripe billing (e.g., Free up to 1,000 actions/month → Pro at $79/mo for 25,000 actions + Slack approvals).
+
+
+
+---
+
+## Part 2: The Multi-Year Roadmap to Unicorn ($1B+ Valuation)
+
+A simple "undo button" is a $10M–$30M SaaS business. To reach **$100M+ ARR (unicorn scale)**, you expand from **undoing mistakes** into becoming the **universal Transaction & Governance Control Plane for autonomous enterprise operations**—the "Datadog + Git" for every action AI takes in the real world.
+
+### Year 1: Production Reliability & Cross-System Sagas ($0 → $3M ARR)
+
+*Goal: Become mandatory infrastructure for any startup running AI agents in production.*
+
+* **Cross-System Distributed Rollbacks (Saga Engine):** Real agents don't just touch one tool—they update HubSpot, charge Stripe, *and* write to Postgres in a single run. Build a deterministic **Saga Orchestrator** that tracks cross-system dependencies and rolls back the entire multi-app chain cleanly.
+* **State Drift & Conflict Resolution:** What if an AI agent updated a customer record at 2:00 PM, a human sales rep edited the same record at 2:05 PM, and you click "Rollback" at 2:10 PM? Build a Git-style merge/conflict UI that detects state drift so rollbacks never silently overwrite human work.
+* **High-Value Connector Marketplace:** Expand beyond Postgres/HubSpot into the systems where mistakes cost real money: **Salesforce, Shopify, Stripe, NetSuite, Jira, Linear, Zendesk, AWS/Terraform, and Snowflake**.
+* **CI/CD Agent Dry-Runs (Shadow Testing):** Let engineering teams replay 1,000 real historical agent tasks against a simulated shadow state inside GitHub Actions before deploying a new prompt or model update.
+
+### Year 2: Enterprise Security, Compliance & Self-Hosted ($3M → $25M ARR)
+
+*Goal: Unlock $25k–$250k/year enterprise contracts.*
+
+* **Self-Hosted / BYOC (Bring Your Own Cloud) Deployment:** Banks, healthcare companies, and large enterprises will never send raw customer payloads to a startup's cloud. Ship a containerized Docker/Kubernetes control plane they run inside their own AWS/GCP VPC (high-margin enterprise licensing).
+* **Tamper-Proof Compliance & Audit Trails:** Cryptographically hash-chain every agent decision, snapshot, human approval, and rollback into immutable logs exportable for **SOC 2, HIPAA, GDPR, and EU AI Act** audits.
+* **Identity & Zero-Standing-Privilege Vault:** Instead of giving agents permanent API keys, your proxy holds the credentials and mints **scoped, 30-second single-use tokens** strictly for approved actions.
+* **Automated Anomaly Circuit Breakers:** Automatically freeze an agent mid-run if it exhibits abnormal behavior (e.g., touching 10x its normal row count, looping, or triggering unusual API error spikes).
+
+### Years 3–5: The Unicorn Layer — "Git for Live Business State" ($25M → $100M+ ARR)
+
+*Goal: Own the execution layer for the autonomous enterprise.*
+
+* **Ephemeral State Branching ("Pull Requests for Operations"):** Instead of agents writing directly to production CRMs, ERPs, and databases, your platform lets 100 agents work in parallel inside **virtualized, isolated state branches**. Humans (or senior verifier agents) review a clean summary diff of all proposed business changes and click **"Merge to Production"**—or discard the entire branch with zero side effects.
+* **Universal Agent Telemetry & Risk Scoring:** Because you sit in the execution path of millions of real-world agent actions across thousands of companies, you own the only dataset on *which models, prompts, and tools actually fail in production*. Monetize this as an enterprise risk-intelligence layer.
+* **Embedded Agentic Liability & Financial Guarantees:** The ultimate enterprise bottleneck to full AI autonomy is **financial liability** (*"Who pays if an autonomous agent makes a $500,000 mistake?"*). Because your platform deterministically enforces blast-radius caps, cryptographic approvals, and instant rollbacks, you can partner with commercial insurers to offer **verified AI Operational Liability Coverage**—turning your software into an irreplaceable industry standard.
+
+---
+
+## Summary: How the Pricing Scales With the Product
+
+| Stage | Core Value Proposition | Typical Pricing |
+| --- | --- | --- |
+| **OSS CLI (Month 1)** | Local undo & diff viewer for solo devs | **$0** (GitHub growth engine) |
+| **SaaS MVP (Months 2–3)** | Cloud journal, Slack approvals, blast-radius rules | **$79 – $299 / mo** |
+| **Year 1–2 (Scale)** | Cross-app Sagas, 20+ connectors, SOC 2 logs, VPC deploy | **$1,500 – $10,000+ / mo** |
+| **Year 3–5 (Unicorn)** | Production state branching, token vault, enterprise governance | **$50k – $500k+ / year** |
+
+Your immediate focus shouldn't be Year 3—it should be getting the **local CLI live in 30 days**, seeing which connectors developers beg for on GitHub, and then launching the **Hosted Slack Approvals + Cloud Journal** as your first paid SaaS tier.
+
+For Months 2–3, do **not** try to build 50 connectors. Only build connectors for tools where an AI agent making a write mistake **costs real money, corrupts customer data, or embarrasses the company**.
+
+---
+
+## 1. The Exact Connectors to Ship in Months 2–3
+
+In late 2026, the most heavily used production MCP servers fall into three buckets: **databases, developer ops, and business/revenue tools**. Ship **5 deep rollback connectors** plus **1 universal policy wrapper**:
+
+| Connector | Why It's Mandatory in Months 2–3 | Rollback / Guard Behavior |
+| --- | --- | --- |
+| **1. PostgreSQL / Supabase** | Supabase and Postgres are the default databases for AI apps. One bad `UPDATE` or `DELETE` without a `WHERE` clause wipes production. | **Full Row-Level Undo:** Snapshots affected rows before write; restores exact rows on rollback. |
+| **2. Stripe** | Agents handle billing, refunds, and subscriptions. Financial mistakes are the #1 reason CTOs buy guardrails. | **Approval Gate + Compensating Undo:** Blocks/pauses refunds or charges over `$X`; voids draft invoices or reverts customer metadata on rollback. |
+| **3. HubSpot (or Salesforce)** | RevOps and support agents constantly mutate CRM contacts, deals, and pipelines. | **Full Field-Level Undo:** Snapshots object JSON via `GET` before `PATCH`/`POST`; restores previous values on rollback. |
+| **4. Linear & GitHub** | Engineering teams connect coding agents to GitHub and Linear first. | **State Undo:** Reopens closed issues, reverts labels/assignees, closes rogue PRs, or deletes bot-created branches. |
+| **5. Slack (Dual Role)** | One of the most widely used MCP servers—and your **primary UI for human approvals**. | **Outbound Guard + Approval Channel:** Holds external/public channel posts for approval, and delivers `[Approve] / [Reject]` buttons for *all* other connectors. |
+| **6. Generic MCP / REST Wrapper** | Covers the long tail (Notion, Jira, Vercel, Zapier MCP, custom internal APIs) without you writing custom code for each. | **Policy & Approval Only:** Logs all payloads, enforces rate/blast-radius caps, and pauses irreversible calls for Slack approval (no auto-rollback until you add an adapter). |
+
+**Rule of thumb:** Skip read-only connectors (like Brave Search, Exa, or Context7). Nobody pays to roll back a web search.
+
+---
+
+## 2. Feature Gates: Free vs. Paid Tiers (Months 2–3)
+
+The golden rule of open-core monetization: **never gate basic local safety for a solo developer.** Give them the local undo engine for free so they champion your tool at work. Gate **team visibility, cloud retention, Slack approvals, and production scale**.
+
+| Feature | Free (OSS CLI + Hobby Cloud) | Pro ($79 / mo) | Team ($249 / mo) |
+| --- | --- | --- | --- |
+| **Local CLI & SQLite Undo** | Unlimited | Unlimited | Unlimited |
+| **Hosted Cloud Actions / mo** | 1,000 actions | 25,000 actions | 150,000 actions |
+| **Snapshot & Log Retention** | 3 days | 30 days | 90 days |
+| **Seats / Team Members** | 1 user | Up to 5 users | Up to 20 users |
+| **Connectors** | Postgres + Generic Wrapper | **All 5+ Native Connectors** (Stripe, HubSpot, Linear, GitHub, Slack) | All Native + Custom Webhook Adapters |
+| **Human-in-the-Loop Approvals** | CLI prompt only | **Slack & Email 1-Click Approvals** | Slack + Multi-Approver Rules (e.g., Finance approves Stripe, Eng approves DB) |
+| **Blast-Radius Circuit Breakers** | Basic (manual config) | **UI Policy Builder** (e.g., max 20 rows/run) | Environment-specific policies (Staging vs. Prod) |
+| **Rollback Execution** | Local CLI only | **1-Click Cloud Web Rollback** | Bulk Rollback + Conflict/Drift Warnings |
+| **Audit Export** | None | CSV / JSON export | Tamper-evident audit logs (SOC 2 ready) |
+
+---
+
+## 3. The 3 Gates That Actually Convert Free Users to Paid
+
+If you only enforce three upgrade triggers in Months 2–3, make it these:
+
+1. **The Slack Approval Gate:** The moment a startup puts an agent in front of Stripe or HubSpot, they want a human to click "Approve" in Slack before the agent deletes a record or issues a refund. Putting Slack approvals in the **$79/mo Pro tier** is your cleanest conversion trigger.
+2. **The 3-Day Log Retention Limit:** On the free tier, cloud snapshots expire after 72 hours. When a team realizes an agent quietly corrupted CRM records last Tuesday and they need to roll it back, they upgrade to Pro (30-day retention) immediately.
+3. **The Revenue Connectors (Stripe & HubSpot):** Keeping Postgres free gets every developer hooked during local testing. Gating **Stripe and HubSpot** (where business revenue lives) behind the Pro tier ensures that companies making money with agents pay you.
+
+
+Copy and paste this updated Go specification directly into your AI coding agent. It assumes your **Command Proxy**, **Policy Engine**, and **Action Journal** are already built, and focuses strictly on adding the **Slack Approval Gate**, **Stripe Adapter**, and **HubSpot Adapter**.
+
+```markdown
+# Technical Specification: Go Extension — Slack Approval Gate, Stripe & HubSpot Adapters
+
+## 1. Existing Foundation (Do Not Rewrite)
+This repository is written in **Go** and already contains:
+- **MCP Command Proxy** (intercepting `tools/call` over stdio)
+- **Policy Engine** (classifying tool calls)
+- **Action Journal** (persisting runs and actions)
+
+**Your task** is to extend this existing architecture by adding:
+1. A **Slack Human-in-the-Loop (HITL) Approval Gate** (pause, approve/reject via Slack, resume).
+2. A **Stripe Connector Adapter** (snapshots, approval gating, and compensating undo).
+3. A **HubSpot Connector Adapter** (snapshots and field-level rollback).
+
+> **CRITICAL STDIO RULE:** `os.Stdout` is strictly reserved for MCP JSON-RPC frames. All logs, HTTP server startup messages, and errors from these new modules MUST write exclusively to `os.Stderr` (e.g., `slog.New(slog.NewJSONHandler(os.Stderr, nil))`).
+
+---
+
+## 2. Core Go Interfaces to Introduce
+
+Integrate these interfaces into the existing proxy execution loop:
+
+```go
+package core
+
+import "context"
+
+type DecisionStatus string
+
+const (
+    DecisionApproved DecisionStatus = "APPROVED"
+    DecisionRejected DecisionStatus = "REJECTED"
+    DecisionTimedOut DecisionStatus = "TIMED_OUT"
+)
+
+type ApprovalDecision struct {
+    ActionID   string
+    Status     DecisionStatus
+    ReviewedBy string // Slack User ID / Handle
+    Reason     string
+}
+
+// ApprovalGate pauses execution until a human responds or context times out.
+type ApprovalGate interface {
+    RequestApproval(ctx context.Context, action ActionRecord) (ApprovalDecision, error)
+}
+
+// ConnectorAdapter handles pre-execution snapshots and compensating rollbacks.
+type ConnectorAdapter interface {
+    Name() string
+    CanHandle(toolName string) bool
+    CaptureBeforeState(ctx context.Context, toolName string, args map[string]any) ([]byte, error)
+    BuildInversePlan(toolName string, args map[string]any, beforeState []byte, afterResult []byte) ([]byte, error)
+    ExecuteRollback(ctx context.Context, inversePlan []byte) error
+}
+
+```
+
+### Required Minor Updates to Existing Policy & Journal
+
+* **Policy Engine:** Add a `REQUIRES_APPROVAL` verdict (distinct from hard `BLOCK` and `ALLOW`).
+* **Action Journal:** Add statuses `PENDING_APPROVAL`, `APPROVED`, `REJECTED`, `TIMED_OUT`, plus nullable columns `approved_by` (TEXT) and `approval_ref` (TEXT, e.g., Slack message `ts`).
+
+---
+
+## 3. Module A: Slack Human-in-the-Loop Approval Gate (`internal/approval/slack`)
+
+### Execution Flow (Pause & Resume)
+
+1. When Policy returns `REQUIRES_APPROVAL`, the proxy writes the action to the Journal as `PENDING_APPROVAL`.
+2. The proxy registers a buffered channel (`chan ApprovalDecision`, size 1) in a thread-safe `sync.Map` keyed by `action.ID`.
+3. The gate sends a **Slack Block Kit** message via `POST https://slack.com/api/chat.postMessage` (using `SLACK_BOT_TOKEN` and `SLACK_APPROVAL_CHANNEL`) displaying:
+* Tool name & target system (e.g., `stripe.create_refund`)
+* Summarized arguments / dollar amount / blast radius
+* Two interactive buttons (`action_id: "approve_action"` and `action_id: "reject_action"`) with `value: action.ID`.
+
+
+4. The proxy goroutine blocks on:
+```go
+select {
+case decision := <-decisionCh:
+    // Update Journal; if APPROVED, forward tool call. If REJECTED, return MCP error to agent.
+case <-time.After(approvalTimeout): // default 5m, configurable
+    // Update Journal to TIMED_OUT, update Slack message, return MCP timeout error to agent.
+case <-ctx.Done():
+    return ApprovalDecision{Status: DecisionTimedOut}, ctx.Err()
+}
+
+```
+
+
+
+### Embedded Webhook Receiver (`POST /webhooks/slack/interactions`)
+
+* Run a lightweight `net/http` server in a background goroutine (configurable port, e.g., `:8085`, exposed locally via ngrok/Cloudflare Tunnel or hosted in SaaS mode).
+* **Security:** Strictly verify `X-Slack-Signature` and `X-Slack-Request-Timestamp` using HMAC-SHA256 with `SLACK_SIGNING_SECRET` (reject requests older than 5 minutes).
+* Parse the `payload` form field, extract `action.ID` and Slack `user.username`, send the `ApprovalDecision` into the matching channel in `sync.Map`, and immediately update the original Slack message (via `response_url` or `chat.update`) to replace the buttons with *"Approved by @user"* or *"Rejected by @user"*.
+
+---
+
+## 4. Module B: Stripe Connector Adapter (`internal/connectors/stripe`)
+
+Use standard `net/http` (or `github.com/stripe/stripe-go/v81`) authenticated via `STRIPE_API_KEY`.
+
+### Tool Classification & Guardrails
+
+* **Require Slack Approval (`REQUIRES_APPROVAL`):**
+* `create_refund` (especially if `amount` > configurable threshold, e.g., `$50` / `5000` cents)
+* `create_charge` / `confirm_payment_intent`
+* `cancel_subscription`
+* `create_payout`
+
+
+* **Reversible (`REVERSIBLE` — Snapshot & Undo):**
+* `create_customer` → Inverse: `DELETE /v1/customers/{created_id}`
+* `update_customer` → Snapshot: `GET /v1/customers/{id}` → Inverse: `POST /v1/customers/{id}` restoring exact prior `email`, `name`, `phone`, `metadata`.
+* `create_invoice` (draft) → Inverse: `DELETE /v1/invoices/{created_id}` (if draft) or `POST /v1/invoices/{created_id}/void` (if finalized).
+* `update_subscription` → Snapshot: `GET /v1/subscriptions/{id}` → Inverse: `POST /v1/subscriptions/{id}` restoring previous price/quantity/metadata.
+
+
+
+### Idempotency
+
+* Pass an `Idempotency-Key: undo-<action_id>` header on all rollback write requests to Stripe so retries never duplicate mutations.
+
+---
+
+## 5. Module C: HubSpot Connector Adapter (`internal/connectors/hubspot`)
+
+Use standard `net/http` against HubSpot CRM v3 API (`https://api.hubapi.com`) authenticated via `HUBSPOT_ACCESS_TOKEN`.
+
+### Tool Classification & Guardrails
+
+* **Require Slack Approval (`REQUIRES_APPROVAL`):**
+* `gdpr_delete` / permanent deletes
+* Batch updates exceeding configurable `max_batch_size` (default: 10 records)
+
+
+* **Reversible (`REVERSIBLE` — Snapshot & Undo):**
+* Supports CRM objects: `contacts`, `deals`, `companies`.
+* `create_<object>`:
+* Snapshot: `nil`
+* After execution: capture returned HubSpot object `id`.
+* Inverse Plan: `DELETE /crm/v3/objects/{object}/{id}` (archives the created record).
+
+
+* `update_<object>`:
+* Snapshot: `GET /crm/v3/objects/{object}/{id}?properties={comma_separated_keys_from_args}` — fetch **only** the properties being modified so the diff and rollback are clean.
+* Inverse Plan: `PATCH /crm/v3/objects/{object}/{id}` with the exact `before_state` property values.
+
+
+* `archive_<object>` (soft delete):
+* Snapshot: `GET /crm/v3/objects/{object}/{id}` (all key properties).
+* Inverse Plan: `POST /crm/v3/objects/{object}` recreating the record with its captured properties (note in journal that HubSpot assigns a new ID on recreation).
+
+
+
+
+
+---
+
+## 6. Phased Implementation Plan
+
+Build and test one phase at a time:
+
+1. **Phase 1 (Wiring & Interfaces):** Add `ApprovalGate` and `ConnectorAdapter` interfaces, update the Policy Engine for `REQUIRES_APPROVAL`, and add the new approval columns/statuses to the existing Journal.
+2. **Phase 2 (Slack Approval Gate):** Implement Block Kit sender, HMAC-verified webhook server, `sync.Map` channel coordinator, and timeout handling. Write unit tests mocking Slack HTTP calls.
+3. **Phase 3 (HubSpot Adapter):** Implement `CaptureBeforeState`, `BuildInversePlan`, and `ExecuteRollback` for Contacts and Deals with `httptest.Server` unit tests.
+4. **Phase 4 (Stripe Adapter):** Implement snapshot, approval-threshold checks, and compensating undo for Customers and Draft Invoices with `httptest.Server` unit tests.
+
+Here is the complete Go implementation plan for all **6 connectors** discussed for your SaaS MVP, ordered by dependency so each phase unlocks the next without rewrites.
+
+---
+
+## Master Connector Architecture
+
+Before building individual connectors, add a **Connector Registry** (`internal/connectors/registry.go`) to your existing proxy so incoming `tools/call` requests route automatically to the right adapter (falling back to the Generic Wrapper if no native adapter matches).
+
+| Phase | Connector | Package Path | Auth / Client | Core Capability |
+| --- | --- | --- | --- | --- |
+| **0** | **Registry & Interfaces** | `internal/connectors` | — | Shared `ConnectorAdapter` & `ApprovalGate` wiring |
+| **1** | **Generic MCP / REST Wrapper** | `internal/connectors/generic` | None (passthrough) | Policy enforcement, blast-radius caps, approval pause |
+| **2** | **Slack (Dual Role)** | `internal/connectors/slack` & `internal/approval/slack` | `net/http` + Bot Token & Signing Secret | Outbound message guard + `[Approve]/[Reject]` UI for all connectors |
+| **3** | **PostgreSQL / Supabase** | `internal/connectors/postgres` | `pgx/v5` + `DATABASE_URL` | Full row-level `before_state` snapshot & SQL rollback |
+| **4** | **HubSpot CRM** | `internal/connectors/hubspot` | `net/http` + Private App Token | Field-level `GET` snapshot & `PATCH`/`DELETE` rollback |
+| **5** | **Stripe** | `internal/connectors/stripe` | `net/http` or `stripe-go/v87` | Dollar-threshold approval gates + idempotent compensating undo |
+| **6** | **Linear & GitHub** | `internal/connectors/linear`, `internal/connectors/github` | `net/http` (GraphQL for Linear, REST v3 for GitHub) | Issue/PR/branch state snapshots & undo |
+
+---
+
+## Phase-by-Phase Build Plan
+
+### Phase 0: Registry & Proxy Wiring (Days 1–2)
+
+* **Goal:** Connect your existing Command Proxy, Policy Engine, and Action Journal to a pluggable adapter layer.
+* **Tasks:**
+1. Define `ConnectorAdapter` (`Name`, `CanHandle`, `CaptureBeforeState`, `BuildInversePlan`, `ExecuteRollback`) and `ApprovalGate` (`RequestApproval`).
+2. Build `Registry.Resolve(toolName string) ConnectorAdapter`—iterates registered native adapters and returns the `GenericAdapter` as default.
+3. Update your existing Policy Engine to support `REQUIRES_APPROVAL` and update your Journal schema with `PENDING_APPROVAL`, `APPROVED`, `REJECTED`, `TIMED_OUT`, `approved_by`, and `approval_ref`.
+4. **Rule:** Ensure all new packages log strictly to `os.Stderr` so `os.Stdout` remains clean for MCP JSON-RPC frames.
+
+
+
+---
+
+### Phase 1: Generic MCP / REST Wrapper (Days 3–4)
+
+* **Goal:** Immediately support every unknown MCP server (Notion, Jira, Zapier, custom internal APIs) with zero custom code.
+* **Tasks:**
+1. `CanHandle`: Always returns `true` (lowest priority fallback).
+2. `CaptureBeforeState` & `BuildInversePlan`: Return `nil` (marks action as `NON_REVERSIBLE_LOGGED`).
+3. **Policy & Blast-Radius:** Enforces `policy.json` allowlists/denylists, max writes per `run_id`, and triggers `ApprovalGate` for any tool matching destructive regex patterns (`delete_*`, `remove_*`, `send_*`, `drop_*`).
+4. **Test:** Verify unknown write tools log arguments, respect blast-radius limits, and pause on destructive patterns.
+
+
+
+---
+
+### Phase 2: Slack — Dual Role (Days 5–9)
+
+* **Goal:** Build the Slack Human-in-the-Loop (HITL) Approval Gate first so every subsequent connector can use it, plus guard outbound Slack messages.
+* **Part A — Approval Gate (`internal/approval/slack`):**
+1. Build Block Kit sender (`POST [https://slack.com/api/chat.postMessage](https://slack.com/api/chat.postMessage)`) showing tool name, arguments, and `[Approve]` / `[Reject]` buttons keyed by `action.ID`.
+2. Run a background `net/http` webhook server (`POST /webhooks/slack/interactions`) with strict **HMAC-SHA256 signature verification** (`X-Slack-Signature` + 5-minute replay check).
+3. Use a `sync.Map` of buffered channels (`chan ApprovalDecision`) to pause the proxy goroutine until Slack responds or hits `approvalTimeout` (default 5m).
+4. Call `response_url` to replace the buttons with *"Approved/Rejected by @user"*.
+
+
+* **Part B — Outbound Guard (`internal/connectors/slack`):**
+1. `REQUIRES_APPROVAL`: Posting to public channels (`#general`, `#announcements`), external Slack Connect channels, or bulk DMs.
+2. `REVERSIBLE`: Posting to internal/private channels → capture returned `channel` + `ts` → Inverse Plan calls `chat.delete` to remove the bot's message.
+
+
+* **Test:** Mock Slack API and webhook callbacks with `httptest.Server`; test approve, reject, timeout, and invalid HMAC rejection.
+
+---
+
+### Phase 3: PostgreSQL / Supabase (Days 10–15)
+
+* **Goal:** Ship full row-level undo for the #1 database in AI apps.
+* **Tasks:**
+1. Connect using `[github.com/jackc/pgx/v5/pgxpool](https://github.com/jackc/pgx/v5/pgxpool)` via `DATABASE_URL` (works identically for standard Postgres and Supabase).
+2. **Hard Blocks / Approval Gates:** Require Slack approval for `DROP`, `TRUNCATE`, `ALTER`, or any `UPDATE`/`DELETE` lacking a `WHERE` clause (or affecting > `max_rows` threshold).
+3. **Snapshot (`CaptureBeforeState`):**
+* For `UPDATE` / `DELETE`: Extract table name and `WHERE` clause, run `SELECT * FROM <table> WHERE <clause>` before forwarding the tool call, and serialize rows to JSON.
+* For `INSERT`: Capture the inserted primary key(s) from the tool response.
+
+
+4. **Rollback (`ExecuteRollback`):** Execute parameterized inverse SQL (`INSERT` for deleted rows, `UPDATE` restoring exact column values for updated rows, `DELETE` by PK for inserted rows) inside a single Postgres transaction.
+
+
+* **Test:** Run integration tests against a local Docker Postgres container covering single-row, multi-row, and idempotent double-rollback scenarios.
+
+---
+
+### Phase 4: HubSpot CRM (Days 16–20)
+
+* **Goal:** Field-level undo for Contacts, Deals, and Companies via HubSpot CRM v3 API (`[https://api.hubapi.com](https://api.hubapi.com)`).
+* **Tasks:**
+1. **Approval Gates:** Require Slack approval for `gdpr_delete` or batch mutations exceeding `max_batch_size` (default 10).
+2. **Snapshots & Inverse Plans:**
+* `create_<object>`: Capture returned `id` → Inverse: `DELETE /crm/v3/objects/{object}/{id}`.
+* `update_<object>`: Snapshot via `GET /crm/v3/objects/{object}/{id}?properties=<keys_being_modified>` → Inverse: `PATCH` restoring exact prior property values.
+* `archive_<object>`: Snapshot key properties via `GET` → Inverse: `POST` to recreate the record (logging the new ID mapping in the journal).
+
+
+
+
+* **Test:** `httptest.Server` unit tests verifying minimal property fetching and exact `PATCH` restoration.
+
+---
+
+### Phase 5: Stripe (Days 21–25)
+
+* **Goal:** Protect revenue operations with dollar-threshold gates and idempotent compensating undo.
+* **Client Note:** Use standard `net/http` (zero dependency bloat) or `[github.com/stripe/stripe-go/v87](https://github.com/stripe/stripe-go/v87)` (requires Go 1.24+ and uses `shopspring/decimal` for exact decimal fields).
+* **Tasks:**
+1. **Approval Gates:** Require Slack approval for `create_refund` (above configurable amount, e.g., 5000 cents), `create_charge`, `cancel_subscription`, and `create_payout`.
+2. **Snapshots & Inverse Plans:**
+* `create_customer` → Inverse: `DELETE /v1/customers/{id}`.
+* `update_customer` / `update_subscription` → Snapshot via `GET` → Inverse: `POST` restoring prior fields/metadata.
+* `create_invoice` → Inverse: `DELETE` (if draft) or `POST /void` (if finalized).
+
+
+3. **Idempotency:** Attach `Idempotency-Key: undo-<action_id>` to every rollback request so retries never double-mutate Stripe.
+
+
+* **Test:** `httptest.Server` tests verifying dollar-threshold routing and idempotency headers.
+
+---
+
+### Phase 6: Linear & GitHub (Days 26–30)
+
+* **Goal:** State undo for engineering and coding agents.
+* **Linear (`internal/connectors/linear`):**
+* Uses standard `net/http` against `[https://api.linear.app/graphql](https://api.linear.app/graphql)`.
+* `create_issue` → Inverse: `issueArchive` mutation.
+* `update_issue` → Snapshot current `stateId`, `assigneeId`, `priority`, `labelIds` via GraphQL query → Inverse: `issueUpdate` mutation restoring prior fields.
+
+
+* **GitHub (`internal/connectors/github`):**
+* **Client Note:** Use standard `net/http` against GitHub's REST API v3 (`[https://api.github.com](https://api.github.com)`)—`google/go-github` was archived on December 31, 2026, so keeping it dependency-free avoids migration churn.
+* **Approval Gates:** Require Slack approval for `merge_pull_request` to `main`/`master`, `delete_repository`, or force-pushes.
+* **Snapshots & Inverse Plans:**
+* `create_issue` / `create_pull_request` → Inverse: `PATCH` state to `closed` + add a rollback comment.
+* `update_issue` (labels/assignees/state) → Snapshot via `GET` → Inverse: `PATCH` restoring exact prior state.
+* `create_branch` → Inverse: `DELETE /repos/{owner}/{repo}/git/refs/heads/{branch}`.
+
+
+
+
+* **Test:** `httptest.Server` tests for both GraphQL (Linear) and REST (GitHub) snapshot/rollback flows.
+
+Append this directly under **Connector 2: Slack — Dual Role** (or as a standalone subsection) in your `SPEC.md`:
+
+```markdown
+### Approval Pause & Resume Coordinator (`internal/approval/coordinator.go`)
+Implement a thread-safe `Coordinator` backed by `sync.Map` (`map[string]chan core.ApprovalDecision`) to decouple the blocking MCP proxy goroutine from the Slack webhook HTTP goroutine.
+
+**Required Method Contract:**
+- `Register(actionID string) (<-chan core.ApprovalDecision, error)`
+  - Creates a buffered channel of size `1` (`make(chan core.ApprovalDecision, 1)`) and stores it via `LoadOrStore`. Returns `ErrAlreadyPending` if already registered.
+  - **Ordering Rule:** MUST be called *before* sending the Slack Block Kit message to prevent race conditions if Slack responds immediately.
+- `Wait(ctx context.Context, actionID string, ch <-chan core.ApprovalDecision, timeout time.Duration) (core.ApprovalDecision, error)`
+  - Blocks with `select` on `<-ch`, `time.NewTimer(timeout)`, and `<-ctx.Done()`.
+  - Must `defer c.pending.Delete(actionID)` and `defer timer.Stop()` to prevent memory/goroutine leaks.
+  - Returns `DecisionTimedOut` on timer expiry or context cancellation.
+- `Resolve(decision core.ApprovalDecision) error`
+  - Atomically removes the channel via `c.pending.LoadAndDelete(decision.ActionID)` so only the **first** click wins (idempotent against double-clicks or concurrent teammate clicks).
+  - Performs a non-blocking send to the buffered channel; returns `ErrActionNotFound` if the action already expired or was resolved.
+
+**Testing Requirement:** Must pass `go test -race ./internal/approval/...` covering happy-path approval, rejection, timeout cleanup, and concurrent double-click resolution.
+
+```
+**No—you do not need a heavy SDK right now.** In fact, because your proxy is written in **Go**, requiring users to use a Go SDK to build custom adapters would lock out the majority of AI developers who write TypeScript and Python.
+
+Trigger.dev uses a TypeScript SDK (`@trigger.dev/sdk`) because developers write durable tasks *inside* their own application codebase and deploy them via Trigger.dev's build system. Your product is a **proxy** that sits *outside* their app. To get that same developer-friendly extensibility without the complexity, use an **HTTP Webhook Adapter Protocol** first, then wrap it in a tiny TypeScript/Python SDK later.
+
+---
+
+### The 3 Ways to Support Custom Adapters in Go
+
+| Approach | How It Works | Best For | Verdict |
+| --- | --- | --- | --- |
+| **1. HTTP Webhook Adapter Protocol** | Your Go proxy calls 3 standard JSON endpoints on the user's server (`/snapshot`, `/inverse`, `/rollback`). | **SaaS MVP (Months 2–6).** Works in Python, TS, Go, Ruby—zero language lock-in. | **Build this first.** |
+| **2. Thin TS/Python Wrapper SDK** | A tiny 100-line npm/PyPI package (`defineAdapter({...})`) that just spins up those 3 HTTP endpoints with types and HMAC auth. | **Developer UX (Month 6+).** Gives you the exact Trigger.dev feel while keeping your Go core untouched. | **Build this second.** |
+| **3. Public Go Package (`pkg/adapter`)** | Move `ConnectorAdapter` out of `internal/` to `pkg/adapter` so Go devs can import it and compile custom binaries (like Caddy). | **Open-source contributors** submitting native adapters to your repo. | **Zero effort; do alongside #1.** |
+
+*(Avoid Go's native `plugin` package—it is Linux-only and breaks across Go minor versions. Avoid `hashicorp/go-plugin` over gRPC until you have enterprise customers asking for local binary plugins.)*
+
+---
+
+### What the "Trigger.dev-Style" Experience Looks Like (Built on Webhooks)
+
+1. **In your Go Proxy (`internal/connectors/webhook`):**
+You build **one** generic `WebhookAdapter` that implements your `ConnectorAdapter` interface. In `policy.json` (or your SaaS dashboard), a user registers their custom internal tool:
+```json
+{
+  "custom_adapters": [
+    {
+      "name": "internal-billing",
+      "tool_prefix": "billing_",
+      "endpoint": "https://api.theircompany.com/agent-undo",
+      "secret": "whsec_..."
+    }
+  ]
+}
+
+```
+
+
+When the proxy sees `billing_update_plan`, it sends a signed `POST` to their endpoint to fetch `before_state` and later to execute `rollback`.
+2. **Later, you ship a tiny TypeScript/Python SDK (`@yourtool/sdk`):**
+Under the hood, it's just a thin wrapper around those 3 HTTP routes, but to the developer it feels just like Trigger.dev:
+```ts
+import { defineAdapter } from "@yourtool/sdk";
+
+export const billingAdapter = defineAdapter({
+  name: "internal-billing",
+  snapshot: async ({ tool, args }) => {
+    return await db.plans.findUnique({ where: { id: args.planId } });
+  },
+  rollback: async ({ beforeState }) => {
+    await db.plans.update({ where: { id: beforeState.id }, data: beforeState });
+  },
+});
+
+```
+
+
+
+This gives you **language-agnostic extensibility on Day 1** with a single 150-line Go file, and a **polished SDK experience** whenever you're ready to market it.

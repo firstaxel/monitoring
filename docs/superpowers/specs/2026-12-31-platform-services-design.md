@@ -1,8 +1,9 @@
 # Design: Open-Core & SaaS Platform Services Roadmap (`monitoring` / `agent-undo`)
 
 **Date:** 2026-12-31  
-**Status:** Approved  
-**Builds On:** [2026-12-31-agent-undo-design.md](2026-12-31-agent-undo-design.md) (implemented on `main` @ `4bad3f4`)
+**Status:** Approved (Reconciled with `FUTURE.txt` SaaS MVP deltas)  
+**Builds On:** [2026-12-31-agent-undo-design.md](2026-12-31-agent-undo-design.md) (implemented on `main` @ `4bad3f4`)  
+**Master Roadmap:** [2026-12-31-saas-roadmap-design.md](2026-12-31-saas-roadmap-design.md)
 
 ---
 
@@ -13,8 +14,8 @@ The core deterministic rollback & MCP proxy foundation is complete and live-veri
 The goal of this next phase is to evolve the repository into an **Open-Core product released in clean waves**:
 
 1. **Wave 1 — Open-Source Zero-Server & Self-Host Foundation:** Remove all adoption friction for solo developers and self-hosting teams. A developer should be able to run `agent-undo proxy` locally in 30 seconds with **zero Postgres and zero server** (embedded SQLite + `agent-undo init`), OR self-host the existing Postgres stack with a single `kiri compose up` / `docker compose up` via embedded auto-migrations.
-2. **Wave 2 — Auth, Remote Ingest (`--server`), Hosted SaaS & Platform Services:** Start with self-contained **`AuthService`** (`auth_db`, users/orgs/RBAC, `au_...` API keys) + **`IngestService`** (`agent-undo --server` so developer laptops never hold raw Postgres credentials), then layer **NATS JetStream** durable background jobs/events (`cmd/worker`), **Notifications & Email**, optional **Stripe Billing** (disabled cleanly in OSS self-hosted mode via `BILLING_ENABLED=false`), **Usage Metering & Retention**, **Redis** caching/rate-limiting, and **OpenTelemetry Observability**.
-3. **Wave 3 — Paid Team Governance Differentiation:** Add **Human-in-the-Loop Approvals** (pausing `IRREVERSIBLE` tool calls for Slack/Dashboard approval instead of only hard-blocking), **S3/R2 Snapshot Offload**, and **Compliance Exports** (CSV/JSON/SIEM).
+2. **Wave 2 — Auth, Low-Latency Remote Ingest (`--server`), Hosted SaaS, Blast-Radius Rules & Slack Approvals:** Start with self-contained **`AuthService`** (`auth_db`, users/orgs/RBAC, `au_...` API keys) + low-latency **`IngestService`** (`agent-undo --server` with local policy version caching and async `READ_ONLY` recording so developer laptops and sidecars keep near-zero latency without holding raw Postgres credentials), then layer **Blast-Radius Policy Rules** (max writes/run, row/batch/dollar caps), **Human-in-the-Loop Slack & Dashboard Approvals** (`approval_db` + `POST /webhooks/slack/interactions` + NATS/in-process wakeups — the #1 paid conversion trigger), **NATS JetStream** durable background jobs/events (`cmd/worker`), **Notifications & Email**, optional **Stripe Billing** (Free / Pro \$79 / Team \$249 + 3/30/90-day retention, disabled cleanly in OSS self-hosted mode via `BILLING_ENABLED=false`), **Redis** caching/rate-limiting, and **OpenTelemetry Observability**.
+3. **Wave 3 — Scale Storage & Enterprise Compliance:** Add **S3/R2 Snapshot Offload** (`pkg/storage`) and **Compliance Audit Exports** (`pkg/export`, CSV/JSON/SIEM). *(Native SaaS Connectors + HTTP Webhook Custom Adapter Protocol are specified separately in [2026-12-31-connectors-and-webhook-adapter-design.md](2026-12-31-connectors-and-webhook-adapter-design.md) and execute right after Wave 2.)*
 
 All three waves are covered in the phased implementation plan so each wave can be executed sequentially when ready.
 
@@ -27,13 +28,13 @@ Easy zero-friction local adoption drives bottom-up developer trust and team upgr
 | Capability | Open Source (Local & Basic Self-Host) | Hosted SaaS (Pro / Team / Enterprise) |
 |---|---|---|
 | **CLI & MCP Proxy** | Full `agent-undo` binary, embedded SQLite default, `policy.json`, `--dry-run`, rollback, `agent-undo init` | Same CLI pointed at `--server https://api...` with scoped `au_...` API key |
-| **Core Adapters** | `filesystem`, `rest`, `postgres`, `generic` | + Priority enterprise adapters (GitHub, Linear, S3, Kubernetes, Stripe) |
-| **Auth & Orgs** | Own Go `AuthService` (email/password, scoped `au_...` API keys, basic single-org / optional `--auth-mode=disabled` for trusted local LAN) | Multi-org workspaces, RBAC (`OWNER`/`ADMIN`/`DEVELOPER`/`AUDITOR`), GitHub/Google OAuth, SSO/SAML |
+| **Core Adapters** | All adapters ship in open-source `pkg/adapter` (unlimited locally & with `BILLING_ENABLED=false`) | Cloud plan gating (`BILLING_ENABLED=true`): Free = `postgres`/`filesystem`/`rest`/`generic`; Pro (\$79) = + `stripe`/`hubspot`/`linear`/`github`/`slack`; Team (\$249) = + Custom Webhook Adapters |
+| **Auth & Orgs** | Own Go `AuthService` (email/password, scoped `au_...` API keys, basic single-org / optional `--auth-mode=disabled` for trusted local LAN) | Multi-org workspaces (Free 1 seat, Pro 5 seats, Team 20 seats), RBAC (`OWNER`/`ADMIN`/`DEVELOPER`/`AUDITOR`), GitHub/Google OAuth, SSO/SAML |
 | **Notifications & Email** | Local SMTP (`axllent/mailpit`) & generic signed webhook | Managed Email (Resend/SES/Postmark), Slack/Discord/PagerDuty rules & digests |
 | **Background Jobs** | Optional in-process bus (minimal solo self-host) or NATS JetStream (`cmd/worker`) | Managed NATS JetStream worker fleet with DLQ replay & high concurrency |
-| **Retention & Storage** | Short configurable retention (e.g., 14 days) in Postgres/SQLite | 90–365 day immutable audit logs, S3/R2 large-snapshot offload, SIEM/CSV export |
-| **Billing & Quotas** | Disabled cleanly (`BILLING_ENABLED=false` → `NoopQuotaEnforcer`) | Stripe subscriptions, metered action quotas, self-serve billing portal |
-| **High-Value Team Hook** | Hard-block `IRREVERSIBLE` calls | **Wave 3:** Human-in-the-loop Approve/Deny workflow via Slack & Dashboard |
+| **Retention & Storage** | Configurable retention (`DEFAULT_RETENTION_DAYS`, `0` = unlimited) in Postgres/SQLite | Cloud retention tiers (Free 3 days, Pro 30 days, Team 90 days), S3/R2 large-snapshot offload, SIEM/CSV export |
+| **Billing & Quotas** | Disabled cleanly (`BILLING_ENABLED=false` → `NoopQuotaEnforcer`) | Stripe subscriptions (Free 1k / Pro \$79 25k / Team \$249 150k actions/mo), metered quotas, self-serve billing portal |
+| **High-Value Team Hook** | Fail-closed `BLOCKED` on `REQUIRE_APPROVAL` in headless local SQLite mode | **Wave 2 MVP:** Slack 1-Click & Dashboard Approvals (Pro) + Multi-Approver / Channel-Routed Rules (Team) + Blast-Radius UI Rules |
 
 ---
 
@@ -58,7 +59,7 @@ Easy zero-friction local adoption drives bottom-up developer trust and team upgr
 - **Exposing PostgreSQL credentials to developer laptops:** Remote `agent-undo` clients must authenticate exclusively with revocable, scoped `au_...` API keys over Connect-Go HTTPS.
 - **Blocking MCP tool execution on slow email/Slack/Stripe calls:** All notifications, emails, and Stripe usage reports MUST be asynchronous via `pkg/events` (NATS JetStream) so proxy latency stays minimal.
 - **Storing plaintext API keys or Stripe webhook drift:** API keys are stored only as SHA-256 hashes (shown once at creation); Stripe webhooks must be signature-verified and idempotent by `stripe_event_id`.
-- **Cross-database SQL joins:** Each new domain (`auth_db`, `billing_db`, `notification_db`) owns its own PostgreSQL database, migrations, and `sqlc` package, communicating across domains only via Go interfaces / Connect-Go RPCs / JetStream events.
+- **Cross-database SQL joins:** Each new domain (`auth_db`, `keystore_db`, `billing_db`, `notification_db`, `approval_db`) owns its own PostgreSQL database, migrations, and `sqlc` package, communicating across domains only via Go interfaces / Connect-Go RPCs / JetStream events.
 
 ---
 
@@ -75,7 +76,7 @@ Easy zero-friction local adoption drives bottom-up developer trust and team upgr
 
 | Approach | Summary | Trade-offs |
 |---|---|---|
-| **1. Modular Services + Dedicated `cmd/worker` + NATS JetStream *(Selected)*** | One Go repo, strict DB-per-service (`policy_db`, `journal_db`, `auth_db`, `billing_db`, `notification_db`), Connect-Go protos, and 3 binaries (`cmd/agent-undo`, `cmd/monitoring`, `cmd/worker`). NATS JetStream (`nats:2.11-alpine`) powers async events/jobs behind a `pkg/events.Bus` interface (with in-process fallback for minimal solo self-host). | Minimal RAM/ops footprint; matches existing `kiri` images; zero JVM/Kafka overhead; clean OSS (`BILLING_ENABLED=false`) vs SaaS boundary; any domain can split into its own deployable binary later with zero proto/client changes. |
+| **1. Modular Services + Dedicated `cmd/worker` + NATS JetStream *(Selected)*** | One Go repo, strict DB-per-service (`policy_db`, `journal_db`, `auth_db`, `keystore_db`, `billing_db`, `notification_db`, `approval_db`), Connect-Go protos, and 3 binaries (`cmd/agent-undo`, `cmd/monitoring`, `cmd/worker`). NATS JetStream (`nats:2.11-alpine`) powers async events/jobs behind a `pkg/events.Bus` interface (with in-process fallback for minimal solo self-host). | Minimal RAM/ops footprint; matches existing `kiri` images; zero JVM/Kafka overhead; clean OSS (`BILLING_ENABLED=false`) vs SaaS boundary; any domain (including `KeystoreService` → `cmd/keystore`) can split into its own deployable binary later with zero proto/client changes. |
 | **2. Separate Microservice Binaries + Apache Kafka from Day 1** | 6+ standalone binaries (`cmd/auth-svc`, `cmd/billing-svc`, `cmd/notify-svc`, etc.) talking over Connect-Go RPC + Kafka (`KRaft`). | Independent scaling from day 1, but heavy operational & memory cost that harms self-hostability and slows iteration before scale demands it. |
 | **3. PostgreSQL-Only Job Queue (No NATS / No Redis)** | Run emails, webhooks, metering, and retention via Postgres `SKIP LOCKED` job tables inside `cmd/monitoring`. | Fewer containers, but couples high-volume event fan-out and real-time alerting to Postgres I/O and loses JetStream consumer groups, stream replay, and decoupled worker scaling. |
 
@@ -96,20 +97,23 @@ proto/
   journal/v1/             # Existing RunService (unchanged)
   ingest/v1/              # NEW: IngestService (remote agent-undo proxy -> monitoring server)
   auth/v1/                # NEW: AuthService (signup, login, OAuth, orgs, members, RBAC, API keys)
-  notification/v1/        # NEW: NotificationService (channels, alert rules, delivery history, test send)
+  keystore/v1/            # NEW: KeystoreService (envelope-encrypted per-org secrets & access audit log; future cmd/keystore boundary)
+  notification/v1/        # NEW: NotificationService (channels, Slack OAuth v2 workspace installs, alert rules, deliveries)
   billing/v1/             # NEW: BillingService (plans, subscription, usage summary, Stripe checkout/portal)
-  approval/v1/            # NEW (Wave 3): ApprovalService (human-in-the-loop pause/approve/deny)
+  approval/v1/            # NEW (Wave 2): ApprovalService (human-in-the-loop pause/approve/deny + Slack interactive webhook)
 
 pkg/
   db/
     migrate/              # Embedded //go:embed migration runner for all DBs
     sqlite/               # Wave 1: Pure-Go SQLite implementation of PolicyRepository + JournalRepository
-    policy/               # Existing policy_db
-    journal/              # Existing journal_db
+    policy/               # Existing policy_db (+ environment scoping)
+    journal/              # Existing journal_db (+ environment, rollback leases, approval refs, pruned_at)
     auth/                 # Wave 2: auth_db (users, orgs, memberships, sessions, api_keys, oauth_accounts)
-    notification/         # Wave 2: notification_db (channels, alert_rules, deliveries)
+    keystore/             # Wave 2: keystore_db (secrets with envelope DEK/KEK encryption, secret_access_logs)
+    notification/         # Wave 2: notification_db (channels, slack_installations, slack_user_links, alert_rules, deliveries)
     billing/              # Wave 2: billing_db (plans, subscriptions, usage_buckets, stripe_events)
-    approval/             # Wave 3: approval_db (approval_requests, approval_decisions)
+    approval/             # Wave 2: approval_db (approval_requests, approval_votes)
+  keystore/               # Envelope encryption (AES-256-GCM DEK wrapped by KEK/KMS interface) + SecretResolver adapter bridge
   events/                 # EventBus interface + NATS JetStream impl + in-process fallback impl
   email/                  # EmailSender interface + SMTP (Mailpit/generic) + Resend/SES provider
   notify/                 # Slack, Discord, PagerDuty, HMAC-SHA256 generic webhook dispatchers
@@ -142,7 +146,7 @@ pkg/
 #### 6.2.3 Embedded Auto-Migrations (`pkg/db/migrate`)
 - Embeds all `pkg/db/<domain>/migrations/*.sql` via `//go:embed` using `goose.SetBaseFS(...)`.
 - `cmd/monitoring` accepts `AUTO_MIGRATE=true` (enabled by default in `compose.yaml`, default `false` in production unless explicitly enabled) to apply migrations on startup for each enabled database.
-- `scripts/init-dbs.sql` initializes `policy_db`, `journal_db`, `auth_db`, `notification_db`, `billing_db`, and `approval_db` on fresh Postgres startup.
+- `scripts/init-dbs.sql` initializes `policy_db`, `journal_db`, `auth_db`, `keystore_db`, `notification_db`, `billing_db`, and `approval_db` on fresh Postgres startup.
 
 ---
 
@@ -157,7 +161,7 @@ Owns `auth_db` exclusively:
   - `invitations` (`id UUID PK`, `org_id UUID`, `email TEXT`, `role TEXT`, `token_hash TEXT UNIQUE`, `expires_at`, `accepted_at`)
   - `sessions` (`id UUID PK`, `user_id UUID`, `refresh_token_hash TEXT UNIQUE`, `expires_at`, `revoked_at`, `user_agent`, `ip_address`)
   - `oauth_accounts` (`provider TEXT`, `provider_user_id TEXT`, `user_id UUID`, `PRIMARY KEY (provider, provider_user_id)`)
-  - `api_keys` (`id UUID PK`, `org_id UUID`, `created_by UUID`, `name TEXT`, `key_prefix TEXT` e.g. `au_live_a1b2c3d4`, `key_hash TEXT UNIQUE` SHA-256, `scopes TEXT[]` e.g. `["proxy:write","runs:read","runs:rollback","policy:write"]`, `last_used_at`, `expires_at`, `revoked_at`, `created_at`)
+  - `api_keys` (`id UUID PK`, `org_id UUID`, `created_by UUID`, `name TEXT`, `environment TEXT NOT NULL DEFAULT 'default'` — scopes key to `'default'`, `'staging'`, or `'production'`, `key_prefix TEXT` e.g. `au_live_a1b2c3d4`, `key_hash TEXT UNIQUE` SHA-256, `scopes TEXT[]` e.g. `["proxy:write","runs:read","runs:rollback","policy:write"]`, `last_used_at`, `expires_at`, `revoked_at`, `created_at`)
 - **Security & Multi-Org Contracts *(includes builder-check calls)*:**
   - Passwords hashed with **Argon2id** (`golang.org/x/crypto/argon2`).
   - **User-scoped JWTs + explicit org resolution *(builder-check call)*:** Access JWTs (15m TTL, Ed25519/HS256) identify `user_id` + `session_id`; active org is passed via `X-Org-ID` header (or `req.tenant_id`) and validated against `memberships` (read-through cached in Redis for 30s and invalidated via NATS on membership/role changes) so role revocations take effect immediately without waiting for JWT expiry.
@@ -172,14 +176,32 @@ Owns `auth_db` exclusively:
 #### 6.3.2 Remote Proxy Mode (`--server`) & `proto/ingest/v1/ingest.proto` (`IngestService`)
 Enabled once `AuthService` + `au_...` API keys exist:
 - **Mode priority in `cmd/agent-undo`:** `--server <url>` (`AGENT_UNDO_SERVER_URL`) + `--api-key` (`AGENT_UNDO_API_KEY`) takes top priority, then direct Postgres, then local SQLite default. Passing both `--server` and `--policy` is rejected as an ambiguous startup error *(builder-check call)*.
+- **Low-Latency `--server` Optimizations *(user priority — zero unnecessary hot-path lag)*:**
+  - **Local Policy Version Cache:** `mcp.RemoteInterceptor` caches the active `policy.Config` in memory with a short TTL (default 15s) using `GetEffectivePolicy(if_none_match_version)` plus response-header `X-AgentUndo-Policy-Version` invalidation hints from `RecordAction`/`StartRun`, making per-call policy evaluation `<1ms` without a server round-trip per tool call.
+  - **Async Buffered `READ_ONLY` Ingest:** `READ_ONLY` tool calls return immediately to the MCP client and enqueue `RecordAction` onto a bounded background buffer (flushed synchronously before `CompleteRun`), giving `~0ms` added network latency on reads. Mutating (`REVERSIBLE`, `BLOCKED`, `REQUIRE_APPROVAL`) calls remain strictly synchronous and fail-closed so no write audit log is ever lost.
 - **Server downtime behavior *(builder-check call)*:** In `--server` mode, if `cmd/monitoring` is unreachable during a mutating `tools/call`, `agent-undo` **fails closed (`BLOCKED`)** rather than allowing unlogged mutations.
 - **RPCs (`IngestService`):**
   - `GetEffectivePolicy(GetEffectivePolicyRequest) returns (GetEffectivePolicyResponse)` — returns active tenant `policy.Config` JSON + version (supports `if_none_match_version` caching).
   - `StartRun(StartRunRequest) returns (StartRunResponse)` — checks `QuotaEnforcer` before creating run.
   - `RecordAction(RecordActionRequest) returns (RecordActionResponse)` — atomically assigns `seq_num`, persists action to `journal_db`, publishes live `WatchRun` event, and emits JetStream event for metering/notifications. Never rejects due to quota after a mutation already executed.
   - `CompleteRun(CompleteRunRequest) returns (CompleteRunResponse)`
-  - **Local rollback write-back *(builder-check call)*:** `BeginRollback`, `ReportRollbackStep`, and `FinishRollback` let `agent-undo rollback <run_id> --server <url>` acquire the server's advisory lock, fetch ordered rollback candidates + inverse plans, execute local filesystem/localhost rollbacks on the developer's machine, and report each `ROLLED_BACK` / `ROLLBACK_FAILED` step and final run status back to `journal_db`. Meanwhile, `agent-undo runs` and `agent-undo inspect` in `--server` mode call `RunService` directly with the `au_...` API key.
-- **Multi-tenant server-side adapter security *(builder-check call)*:** When `AUTH_MODE=enforced` (multi-tenant server), `cmd/monitoring` disables host `filesystem` writes and `os.Getenv(AuthEnv)` lookups (unless `ALLOW_SERVER_LOCAL_ADAPTERS=true` for trusted single-tenant self-host). Server-side `RunService.RollbackRun` skips client-local `filesystem` actions with step status `SKIPPED_CLIENT_ONLY` (so local files are rolled back via `agent-undo rollback --server`), and executes server-side REST rollbacks strictly through an SSRF-hardened `http.Transport` using encrypted per-org connector credentials (`connector_secrets` table in `policy_db`, AES-256-GCM via `ENCRYPTION_KEY`).
+  - **Local rollback write-back *(updated builder-check call — multi-replica DB lease)*:** `BeginRollback`, `ReportRollbackStep`, and `FinishRollback` coordinate via a **DB-backed rollback lease** (`rollback_lease_token UUID` + `rollback_lease_expires_at TIMESTAMPTZ` on `journal_db.runs`, default 2-minute TTL refreshed on each `ReportRollbackStep`, checked atomically inside `InTx` by both `RunService.RollbackRun` and `IngestService.BeginRollback`). This avoids pinning session-level `pgxpool.Conn` advisory locks across multi-replica unary RPCs or leaking locks if a client crashes mid-rollback. Meanwhile, `agent-undo runs` and `agent-undo inspect` in `--server` mode call `RunService` directly with the `au_...` API key.
+- **Hybrid Local + Cloud Credential & Multi-Tenant Server Adapter Security *(user decision 1A + builder-check call)*:**
+  - In `--server` mode, local `agent-undo` uses local environment variables (`STRIPE_API_KEY`, `HUBSPOT_ACCESS_TOKEN`, `TARGET_DATABASE_URL`, etc.) for zero-latency pre-state snapshots and risk checks.
+  - For **1-Click Cloud Web Rollback** (`RunService.RollbackRun` / `RollbackToSeq` / `BulkRollbackRuns`) in multi-tenant mode (`AUTH_MODE=enforced` and `ALLOW_SERVER_LOCAL_ADAPTERS=false`), `cmd/monitoring` disables host `filesystem` writes and never reads `os.Getenv` for customer credentials. Instead, it resolves per-org credentials exclusively from **`KeystoreService` (`keystore_db`)** and routes all outbound HTTP/DB rollback connections through `netutil.NewSSRFProtectedHTTPClient` / SSRF-checked dialer.
+  - Client-local targets (`filesystem`, and `postgres` runs without a cloud Postgres DSN stored in `KeystoreService`) return rollback step status `SKIPPED_CLIENT_ONLY` on cloud rollback so local targets undo safely via `agent-undo rollback --server`.
+  - When `BILLING_ENABLED=true`, connector plan entitlements (`QuotaEnforcer.AllowConnector`) are enforced on `PolicyService.UpdatePolicy` (rejecting unauthorized connector activation) and on `IngestService.GetEffectivePolicy` (disabling connectors if a plan downgrades).
+
+#### 6.3.2b Dedicated Keystore Service (`keystore_db`, `proto/keystore/v1/keystore.proto`, `pkg/keystore`) *(Zero-Hop In-Process Today, Future `cmd/keystore` Boundary)*
+Isolates all customer credentials (connector API keys, cloud Postgres/Supabase DSNs, webhook HMAC secrets, Slack OAuth bot tokens, notification channel secrets) out of `policy_db` and `notification_db` into a dedicated `keystore_db` with zero extra network latency in Stage 2:
+- **Tables (`keystore_db`):**
+  - `secrets` (`id UUID PK`, `org_id UUID NOT NULL`, `name TEXT NOT NULL`, `environment TEXT NOT NULL DEFAULT 'default'`, `kind TEXT NOT NULL` — `CONNECTOR`, `WEBHOOK`, `SLACK_BOT`, `NOTIFICATION`, `key_version INTEGER NOT NULL DEFAULT 1`, `wrapped_dek BYTEA NOT NULL`, `ciphertext BYTEA NOT NULL`, `nonce BYTEA NOT NULL`, `created_by UUID`, `updated_at TIMESTAMPTZ`, `revoked_at TIMESTAMPTZ`, `UNIQUE (org_id, environment, name)`)
+  - `secret_access_logs` (`id UUID PK`, `org_id UUID NOT NULL`, `secret_id UUID NOT NULL`, `actor_type TEXT NOT NULL` — `USER`/`SERVICE`/`WORKER`, `actor_id TEXT NOT NULL`, `action TEXT NOT NULL` — `CREATE`/`ROTATE`/`DECRYPT`/`DELETE`, `purpose TEXT NOT NULL`, `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`)
+- **Envelope Encryption (`pkg/keystore`):**
+  - Every secret is encrypted with its own random 256-bit Data Encryption Key (DEK, AES-256-GCM with `org_id:environment:name` as AAD); the DEK is wrapped by a pluggable `MasterKeyProvider` (Stage 2: `KEYSTORE_MASTER_KEY` env-backed KEK supporting rotation via `key_version`; Year 2: AWS/GCP KMS or HashiCorp Vault).
+  - Plaintext secret values are **never** returned by `ListSecrets` (returns metadata only: `name`, `kind`, `environment`, `key_version`, `updated_at`), and every server-side `Resolve` call writes an entry to `secret_access_logs`.
+- **RPCs (`keystore.v1.KeystoreService`, `ADMIN`/`OWNER` only):** `PutSecret`, `RotateSecret`, `ListSecrets`, `DeleteSecret`, `ListSecretAccessLogs`.
+- **Deployment Boundary:** Wired directly in-process inside `cmd/monitoring` and `cmd/worker` via a Go `SecretResolver` interface today (zero RPC hop latency), and cleanly extractable into a standalone mTLS-isolated `cmd/keystore` binary in Year 2 with zero schema or caller changes.
 
 #### 6.3.3 Event Bus & Background Worker (`pkg/events`, `cmd/worker`, NATS JetStream)
 - **Why NATS JetStream (`nats:2.11-alpine`):** Single ~15 MB container (already in your `kiri`), persistent durable streams with ACK/NAK retries, consumer groups, backoff redelivery, and Dead-Letter Queue (DLQ) — zero JVM/ZooKeeper/Kafka overhead.
@@ -203,9 +225,14 @@ Enabled once `AuthService` + `au_...` API keys exist:
 #### 6.3.4 Notification & Email Service (`notification_db`, `proto/notification/v1/notification.proto`)
 Owns `notification_db` exclusively:
 - **Tables:**
-  - `notification_channels` (`id UUID PK`, `org_id UUID`, `kind TEXT` — `EMAIL`, `SLACK`, `DISCORD`, `WEBHOOK`, `PAGERDUTY`, `name TEXT`, `config_encrypted BYTEA` AES-256-GCM encrypted webhook URL / secret / recipients, `enabled BOOLEAN`, `created_at`)
+  - `notification_channels` (`id UUID PK`, `org_id UUID`, `kind TEXT` — `EMAIL`, `SLACK`, `DISCORD`, `WEBHOOK`, `PAGERDUTY`, `name TEXT`, `secret_ref TEXT` referencing `keystore_db` for webhook URL / signing secret / credentials, `config_json JSONB` for non-secret settings like channel ID or recipients, `enabled BOOLEAN`, `created_at`)
+  - `slack_installations` *(user decision 2A — multi-tenant "Add to Slack" OAuth v2)* (`org_id UUID PK`, `team_id TEXT UNIQUE NOT NULL`, `team_name TEXT`, `bot_user_id TEXT`, `bot_token_secret_ref TEXT NOT NULL` stored in `keystore_db`, `default_approval_channel_id TEXT`, `installed_by UUID`, `installed_at TIMESTAMPTZ`)
+  - `slack_user_links` *(optional Team RBAC mapping)* (`org_id UUID`, `slack_user_id TEXT`, `user_id UUID`, `PRIMARY KEY (org_id, slack_user_id)`)
   - `alert_rules` (`id UUID PK`, `org_id UUID`, `channel_id UUID REFERENCES notification_channels(id) ON DELETE CASCADE`, `event_type TEXT` — `ACTION_BLOCKED`, `ROLLBACK_FAILED`, `ROLLBACK_COMPLETED`, `POLICY_UPDATED`, `QUOTA_WARNING`, `tool_pattern TEXT`, `enabled BOOLEAN`)
   - `notification_deliveries` (`id UUID PK`, `org_id UUID`, `channel_id UUID`, `event_id UUID`, `status TEXT` — `PENDING`, `DELIVERED`, `FAILED`, `attempts INTEGER`, `last_error TEXT`, `created_at`, `delivered_at`)
+- **Multi-Tenant Slack OAuth v2 Endpoints (`cmd/monitoring`):**
+  - `GET /oauth/slack/install` (authenticated via short-lived signed state token from `NotificationService.BeginSlackInstall`) redirects org admin to Slack OAuth v2 (`chat:write`, `channels:read`, `groups:read`, `im:write`).
+  - `GET /oauth/slack/callback` exchanges `code` server-side using `SLACK_CLIENT_ID`/`SLACK_CLIENT_SECRET`, stores the `xoxb-...` bot token in `KeystoreService`, and upserts `slack_installations`. Single-tenant self-hosters can skip OAuth and set `SLACK_BOT_TOKEN` + `SLACK_APPROVAL_CHANNEL` directly.
 - **Email Providers (`pkg/email`):**
   - `EMAIL_PROVIDER=smtp` (default — works directly with local **`axllent/mailpit`** on `localhost:1025` / web UI `http://localhost:8025` or any self-hosted SMTP server!)
   - `EMAIL_PROVIDER=resend` (or `postmark`/`ses` via standard HTTP API — zero heavy SDK bloat)
@@ -218,7 +245,8 @@ Strictly gated behind **`BILLING_ENABLED=true|false`** (default `false` in OSS/s
   - `BillingService` is not mounted; `billing_db` connection is skipped; `QuotaEnforcer` uses `NoopQuotaEnforcer` (unlimited actions/members/retention). Zero Stripe keys required.
 - When `BILLING_ENABLED=true`:
   - Owns `billing_db` exclusively:
-    - `plans` (`id TEXT PK` — `free`, `pro`, `team`, `enterprise`, `stripe_price_id TEXT`, `monthly_action_limit BIGINT`, `retention_days INTEGER`, `max_members INTEGER`, `allow_approvals BOOLEAN`, `allow_sso BOOLEAN`)
+    - `plans` (`id TEXT PK` — `free`, `pro`, `team`, `enterprise`, `stripe_price_id TEXT`, `monthly_action_limit BIGINT`, `retention_days INTEGER`, `max_members INTEGER`, `allow_approvals BOOLEAN`, `allow_multi_approver BOOLEAN`, `allow_native_connectors BOOLEAN`, `allow_webhook_adapters BOOLEAN`, `allow_sso BOOLEAN`)
+      - Default seeded tiers: **`free`** (1,000 actions/mo, 3-day retention, 1 seat, core adapters only), **`pro`** (\$79/mo, 25,000 actions/mo, 30-day retention, 5 seats, native connectors + Slack 1-click approvals), **`team`** (\$249/mo, 150,000 actions/mo, 90-day retention, 20 seats, + custom webhook adapters + multi-approver/channel routing + audit export).
     - `subscriptions` (`org_id UUID PK`, `stripe_customer_id TEXT UNIQUE`, `stripe_subscription_id TEXT UNIQUE`, `plan_id TEXT REFERENCES plans(id)`, `status TEXT` — `active`, `trialing`, `past_due`, `canceled`, `current_period_start`, `current_period_end`, `cancel_at_period_end BOOLEAN`, `updated_at`)
     - `usage_buckets` (`org_id UUID`, `period_start TIMESTAMPTZ`, `metric TEXT` — `actions_intercepted`, `snapshot_bytes`, `count BIGINT`, `synced_to_stripe_at TIMESTAMPTZ`, `PRIMARY KEY (org_id, period_start, metric)`)
     - `stripe_events` (`event_id TEXT PRIMARY KEY`, `event_type TEXT`, `processed_at TIMESTAMPTZ`) — guarantees idempotent webhook processing.
@@ -237,18 +265,39 @@ Strictly gated behind **`BILLING_ENABLED=true|false`** (default `false` in OSS/s
   - **OpenTelemetry Tracing (`OTEL_EXPORTER_OTLP_ENDPOINT`):** Propagates trace context across Connect-Go RPCs (`otelconnect`), NATS JetStream headers, and `pgx` queries.
   - **Prometheus Metrics (`GET /metrics` on internal admin port or authenticated route):** Action counts by `classification`/`status`/`adapter`, intercept latency histograms, rollback success/failure counters, JetStream consumer lag, and active `WatchRun` streams.
 
+#### 6.3.8 Blast-Radius Rules, Environment-Specific Policies, & Bulk Rollback *(user decision 3A)*
+- **Environment-Specific Policies (`policy_db`, `journal_db`, `auth_db`):**
+  - Migrate `policy_db.policies` primary key from `(tenant_id)` to `(tenant_id, environment)` (default `'default'`; Team plan unlocks named environments such as `'staging'` and `'production'`), and add `environment TEXT NOT NULL DEFAULT 'default'` to `policy_versions`, `journal_db.runs`, and `auth_db.api_keys`.
+  - Additive optional `string environment` field on `PolicyService` RPCs (`GetPolicy`, `UpdatePolicy`, `TestPolicy`, `ListPolicyVersions`) and `RunService.ListRuns` — omitting it defaults to `"default"`, preserving 100% backwards compatibility with Stage 0 clients.
+- **Bulk Rollback (`RunService.BulkRollbackRuns`):**
+  - Additive RPC on `journal.v1.RunService` (gated to Team tier when `BILLING_ENABLED=true`) accepting `repeated string run_ids` (bounded max 25 per request) and executing idempotent rollbacks sequentially in reverse chronological `created_at` order, returning per-run rollback reports without silently swallowing failures.
+- **Blast-Radius Controls (`pkg/policy`, `pkg/service/intercept.go`):**
+  - Extend `policy.Config` with `BlastRadius.MaxWritesPerRun int` (default `0` = unlimited; counts non-read-only executed actions for `run_id` and blocks or escalates via `BlastRadius.OnLimitExceeded`: `"BLOCK"` default or `"REQUIRE_APPROVAL"`).
+  - `Rule` gains optional approval-routing fields: `RequiredApprovals int` (default `1`; Team tier supports `>= 2`), `ApprovalChannelID string` (optional Slack channel ID override, e.g., Finance channel for Stripe, Eng channel for Postgres), and `ApproverRoles []string` (optional RBAC role filter for Dashboard and mapped Slack approvers).
+  - `pkg/policy` adds `RequireApproval Classification = "REQUIRE_APPROVAL"` alongside `READ_ONLY`, `REVERSIBLE`, and `IRREVERSIBLE`.
+
+#### 6.3.9 Human-in-the-Loop Approvals & Slack Interactive Gate (`proto/approval/v1`, `approval_db`, `POST /webhooks/slack/interactions`)
+*(Pulled into Wave 2 as the #1 SaaS MVP conversion trigger; backed by `approval_db` + `pkg/events` rather than an in-process `sync.Map` so multi-replica `cmd/monitoring` instances stay consistent and Slack + Dashboard approvals stay synchronized.)*
+- **Database (`approval_db`):**
+  - `approval_requests` (`id UUID PK`, `org_id UUID`, `run_id UUID`, `client_request_id TEXT`, `tool_name TEXT`, `adapter_name TEXT`, `arguments_json JSONB`, `risk_summary_json JSONB`, `required_approvals INTEGER NOT NULL DEFAULT 1`, `approval_channel_id TEXT`, `approver_roles TEXT[]`, `slack_channel_id TEXT`, `slack_message_ts TEXT`, `status TEXT` — `PENDING`/`APPROVED`/`DENIED`/`EXPIRED`, `expires_at TIMESTAMPTZ`, `created_at TIMESTAMPTZ`, `resolved_at TIMESTAMPTZ`, `UNIQUE (run_id, client_request_id)`).
+  - `approval_votes` (`id UUID PK`, `request_id UUID REFERENCES approval_requests(id) ON DELETE CASCADE`, `reviewer_id TEXT NOT NULL`, `reviewer_source TEXT NOT NULL` — `DASHBOARD`/`SLACK`, `decision TEXT NOT NULL` — `APPROVE`/`DENY`, `note TEXT`, `created_at TIMESTAMPTZ`, `UNIQUE (request_id, reviewer_id)` — guarantees atomic first-click-wins idempotency per reviewer even on concurrent Slack double-clicks).
+- **Pause & Resume Flow:**
+  - When a call classifies as `REQUIRE_APPROVAL` (from a policy rule, blast-radius cap, or Stage 3 adapter `RiskEvaluator`), the proxy holds open Connect-Go server-streaming RPC `ApprovalService.RequestAndWatchApproval` (exempt from HTTP `WriteTimeout` via `http.NewResponseController`, idempotent by `(run_id, client_request_id)`, flushing initial `PENDING` frame immediately) up to `approval_timeout` (default 5m; fail-closed `BLOCKED` on timeout or denial).
+  - `ApprovalService` persists the `approval_requests` row and publishes `agent.events.approval.requested` onto `pkg/events`. `cmd/worker` (or in-process bus) resolves the org's Slack bot token from `KeystoreService` (via `slack_installations`, or `SLACK_BOT_TOKEN` in single-tenant self-host) and sends a Slack Block Kit message (`POST https://slack.com/api/chat.postMessage`) displaying tool name, target system, risk summary/arguments, and interactive `[Approve]` (`action_id: "approve_action"`) / `[Reject]` (`action_id: "reject_action"`) buttons with `value: approval_request_id`, storing `slack_channel_id` and `slack_message_ts`.
+  - **Slack Interactive Webhook (`POST /webhooks/slack/interactions` on `cmd/monitoring` `chi` router) *(user decision 2A)*:** Bypasses Connect auth middleware; strictly verifies `X-Slack-Signature` and `X-Slack-Request-Timestamp` via HMAC-SHA256 using `SLACK_SIGNING_SECRET` (rejecting requests older than 5 minutes); verifies `payload.team.id` matches the `slack_installations.team_id` of `approval_request.org_id` (preventing cross-tenant spoofing); when `approver_roles` is empty, trusts any member in that Slack channel (teams restrict via private channels like `#agent-approvals`), and when `approver_roles` is set (Team tier), validates `payload.user.id` via `slack_user_links` → `auth_db.memberships`; records the vote inside `approval_db.InTx` (any `DENY` resolves immediately to `DENIED`; `APPROVE` resolves to `APPROVED` once distinct approve votes `>= required_approvals`), publishes `agent.events.approval.decided` to wake waiting streams across replicas, and immediately posts to Slack `response_url` replacing the buttons with *"Approved by @user"* / *"Rejected by @user"* (or *"1/2 approvals — Approved by @user"* until quorum is met).
+  - **Post-approval execution & Rollback Eligibility *(builder-check call)*:**
+    - Once `APPROVED`, the tool call executes directly without requiring a reversible `before_state` snapshot (best-effort snapshot + inverse plan captured right after approval if an adapter supports it); `journal_db.actions` stores nullable `approved_by` and `approval_ref`, exposed as optional additive fields on `journal.v1.Action` alongside `snapshots_pruned_at`.
+    - `ListRollbackCandidates` includes `classification IN ('REVERSIBLE', 'REQUIRE_APPROVAL') AND inverse_plan_json IS NOT NULL` (rolling back approved actions that *did* produce an inverse plan, such as escalated 60-row Postgres `UPDATE`s or HubSpot batches), while `REQUIRE_APPROVAL` actions with `inverse_plan_json IS NULL` (e.g., approved `DROP TABLE` or Stripe refund) are reported as `SKIPPED_NON_REVERSIBLE_APPROVED` without forcing `PARTIAL_ROLLBACK`.
+  - **Zero-server local SQLite mode:** `REQUIRE_APPROVAL` fails closed (`BLOCKED`) when running locally without a server (stdio framing is never interrupted for terminal prompts).
+
 ---
 
-### 6.4 Wave 3 — High-Value Paid Team Differentiation
+### 6.4 Wave 3 — Scale Storage & Enterprise Compliance
 
-1. **Human-in-the-Loop Approvals (`proto/approval/v1`, `approval_db`) *(includes builder-check calls)*:**
-   - Policy rules gain a 4th action mode: `REQUIRE_APPROVAL` (in addition to `READ_ONLY`, `REVERSIBLE`, `IRREVERSIBLE`).
-   - When triggered during `InterceptCall`, the action enters `status = APPROVAL_PENDING`, emits `agent.events.approval.requested` (which dispatches interactive Approve/Deny buttons to Slack & Dashboard), and holds open a server-streaming RPC `ApprovalService.RequestAndWatchApproval` (exempt from HTTP `WriteTimeout` like `WatchRun`, idempotent by `(run_id, client_request_id)` so reconnects never double-prompt) up to `approval_timeout` (default 5m, fail-closed `BLOCKED` on timeout or denial).
-   - **Post-approval execution:** Once approved, the tool call executes directly without requiring a reversible `before_state` snapshot (best-effort snapshot captured right after approval only if an adapter supports it).
-   - **Zero-server SQLite mode:** `REQUIRE_APPROVAL` fails closed (`BLOCKED`) when running locally without a server.
-2. **S3 / R2 Snapshot Offload (`pkg/storage`):**
-   - Large `before_state_json` / `after_state_json` payloads above a threshold (e.g., 64 KiB) are compressed (zstd/gzip) and stored in S3/Cloudflare R2/MinIO with content-addressed keys (`s3://<bucket>/<org_id>/<run_id>/<action_id>/before.zst`), storing only a compact pointer in `journal_db` to keep Postgres fast and cheap at scale.
-3. **Compliance Audit Export:**
+1. **S3 / R2 Snapshot Offload (`pkg/storage`) *(includes builder-check call)*:**
+   - Large `before_state_json`, `after_state_json`, and `inverse_plan_json` payloads above a threshold (default `65536` bytes) are compressed (zstd/gzip) and stored in S3/Cloudflare R2/MinIO with content-addressed keys (`s3://<bucket>/<org_id>/<run_id>/<action_id>/<field>.zst`), storing only a compact `$blob_ref` pointer in `journal_db`.
+   - `RunService.ListActions` keeps RPC payloads bounded by returning inline JSON when stored inline or compact offloaded flags (`before_state_offloaded`, `after_state_offloaded`) when offloaded, paired with an additive `RunService.GetActionSnapshot(action_id, field)` RPC for on-demand dashboard diff loading. `RollbackRun`, `RollbackToSeq`, and `BeginRollback` hydrate offloaded `inverse_plan_json` transparently from `pkg/storage`.
+2. **Compliance Audit Export (`pkg/export`):**
    - Async `cmd/worker` job generating signed CSV/JSON run/action audit bundles (stored temporarily in object storage with expiring download URLs) + webhook SIEM streaming.
 
 ---
@@ -262,8 +311,8 @@ Keep `compose.yaml` clean with **Compose profiles** so solo devs only spin up wh
 
 New environment variables (added progressively per wave, synced to `.env.example`):
 - Wave 1: `AUTO_MIGRATE`, `AGENT_UNDO_DB_PATH`
-- Wave 2: `AGENT_UNDO_SERVER_URL`, `AGENT_UNDO_API_KEY`, `AUTH_DATABASE_URL`, `NOTIFICATION_DATABASE_URL`, `BILLING_DATABASE_URL`, `AUTH_MODE`, `ALLOW_SIGNUP`, `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD`, `ALLOW_SERVER_LOCAL_ADAPTERS`, `JWT_SIGNING_KEY`, `ENCRYPTION_KEY`, `GITHUB_CLIENT_ID`/`SECRET`, `GOOGLE_CLIENT_ID`/`SECRET`, `NATS_URL`, `REDIS_URL`, `EMAIL_PROVIDER`, `SMTP_HOST`/`PORT`/`USER`/`PASS`/`FROM`, `RESEND_API_KEY`, `ALLOW_PRIVATE_WEBHOOKS`, `DEFAULT_RETENTION_DAYS`, `BILLING_ENABLED`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `OTEL_EXPORTER_OTLP_ENDPOINT`
-- Wave 3: `APPROVAL_DATABASE_URL`, `S3_ENDPOINT`/`BUCKET`/`ACCESS_KEY`/`SECRET_KEY`, `SNAPSHOT_OFFLOAD_THRESHOLD_BYTES`
+- Wave 2: `AGENT_UNDO_SERVER_URL`, `AGENT_UNDO_API_KEY`, `AUTH_DATABASE_URL`, `KEYSTORE_DATABASE_URL`, `NOTIFICATION_DATABASE_URL`, `BILLING_DATABASE_URL`, `APPROVAL_DATABASE_URL`, `AUTH_MODE`, `ALLOW_SIGNUP`, `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD`, `ALLOW_SERVER_LOCAL_ADAPTERS`, `JWT_SIGNING_KEY`, `KEYSTORE_MASTER_KEY`, `GITHUB_CLIENT_ID`/`SECRET`, `GOOGLE_CLIENT_ID`/`SECRET`, `SLACK_CLIENT_ID`/`SECRET`, `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET`, `SLACK_APPROVAL_CHANNEL`, `APPROVAL_TIMEOUT`, `NATS_URL`, `REDIS_URL`, `EMAIL_PROVIDER`, `SMTP_HOST`/`PORT`/`USER`/`PASS`/`FROM`, `RESEND_API_KEY`, `ALLOW_PRIVATE_WEBHOOKS`, `DEFAULT_RETENTION_DAYS`, `BILLING_ENABLED`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `OTEL_EXPORTER_OTLP_ENDPOINT`
+- Wave 3: `S3_ENDPOINT`/`BUCKET`/`ACCESS_KEY`/`SECRET_KEY`, `SNAPSHOT_OFFLOAD_THRESHOLD_BYTES`
 
 ---
 
