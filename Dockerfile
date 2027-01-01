@@ -37,7 +37,9 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags="-s -w" -o /bin/billing ./cmd/billing && \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -ldflags="-s -w" -o /bin/worker ./cmd/worker
+    go build -trimpath -ldflags="-s -w" -o /bin/worker ./cmd/worker && \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
+    go build -trimpath -ldflags="-s -w" -o /bin/gateway ./cmd/gateway
 
 # production: minimal runtime image running as an unprivileged user
 FROM alpine:3.24 AS production
@@ -51,6 +53,7 @@ COPY --from=builder /bin/journal /bin/journal
 COPY --from=builder /bin/notification /bin/notification
 COPY --from=builder /bin/billing /bin/billing
 COPY --from=builder /bin/worker /bin/worker
+COPY --from=builder /bin/gateway /bin/gateway
 
 USER 65534:65534
 
