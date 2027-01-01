@@ -74,7 +74,9 @@ type Store struct {
 	closeCancel context.CancelFunc
 
 	lockMu sync.Mutex
+	closed bool
 	locks  map[int64]struct{}
+	wg     sync.WaitGroup
 }
 
 // Open creates parent directories (0o700) for file-backed paths, opens a
@@ -88,7 +90,8 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	}
 
 	isMemory := isMemoryDSN(trimmed)
-	if !isMemory && !strings.HasPrefix(trimmed, "file:") {
+	isPlainFile := !isMemory && !strings.HasPrefix(trimmed, "file:")
+	if isPlainFile {
 		dir := filepath.Dir(trimmed)
 		if dir != "" && dir != "." {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -119,6 +122,15 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("migrate sqlite database: %w", err)
 	}
 
+	if isPlainFile {
+		if err := os.Chmod(trimmed, 0o600); err != nil {
+			slog.WarnContext(ctx, "failed to set sqlite database file permissions",
+				slog.String("db_path", trimmed),
+				slog.Any("error", err),
+			)
+		}
+	}
+
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 
 	return &Store{
@@ -136,9 +148,16 @@ func (s *Store) Close() error {
 		return nil
 	}
 
-	if s.closeCancel != nil {
-		s.closeCancel()
+	s.lockMu.Lock()
+	s.closed = true
+	cancel := s.closeCancel
+	s.lockMu.Unlock()
+
+	if cancel != nil {
+		cancel()
 	}
+
+	s.wg.Wait()
 
 	if s.db == nil {
 		return nil
@@ -192,6 +211,11 @@ func (s *Store) TryAdvisoryLock(ctx context.Context, key int64) (unlock func() e
 	}
 
 	s.lockMu.Lock()
+	if s.closed {
+		s.lockMu.Unlock()
+
+		return nil, false, errors.New("sqlite: store is closed")
+	}
 	if _, held := s.locks[key]; held {
 		s.lockMu.Unlock()
 
@@ -228,9 +252,9 @@ func (s *Store) TryAdvisoryLock(ctx context.Context, key int64) (unlock func() e
 		nowStr,
 	).Scan(&acquiredOwner)
 	if err != nil {
-		releaseLocal()
-
 		if errors.Is(err, sql.ErrNoRows) {
+			releaseLocal()
+
 			return nil, false, nil
 		}
 
@@ -244,13 +268,36 @@ func (s *Store) TryAdvisoryLock(ctx context.Context, key int64) (unlock func() e
 		)
 		cancel()
 
+		releaseLocal()
+
 		return nil, false, fmt.Errorf("acquire sqlite advisory lock: %w", mapError(err))
 	}
+
+	s.lockMu.Lock()
+	if s.closed {
+		s.lockMu.Unlock()
+
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		_, _ = s.db.ExecContext(
+			cleanupCtx,
+			`DELETE FROM advisory_locks WHERE lock_key = ? AND owner_id = ?`,
+			key,
+			ownerID,
+		)
+		cancel()
+
+		releaseLocal()
+
+		return nil, false, errors.New("sqlite: store is closed")
+	}
+	s.wg.Add(1)
+	s.lockMu.Unlock()
 
 	renewCtx, cancelRenew := context.WithCancel(s.closeCtx)
 	done := make(chan struct{})
 
 	go func() {
+		defer s.wg.Done()
 		defer close(done)
 		s.renewAdvisoryLock(renewCtx, key, ownerID)
 	}()
@@ -421,12 +468,12 @@ func mapError(err error) error {
 		case sqlite3lib.SQLITE_CONSTRAINT_UNIQUE, sqlite3lib.SQLITE_CONSTRAINT_PRIMARYKEY:
 			return fmt.Errorf("%w: %w", &pgconn.PgError{
 				Code:    sqlStateUniqueViolation,
-				Message: sqliteErr.Error(),
+				Message: "unique constraint violation",
 			}, err)
 		case sqlite3lib.SQLITE_CONSTRAINT_FOREIGNKEY:
 			return fmt.Errorf("%w: %w", &pgconn.PgError{
 				Code:    sqlStateForeignKeyViolation,
-				Message: sqliteErr.Error(),
+				Message: "foreign key constraint violation",
 			}, err)
 		}
 	}

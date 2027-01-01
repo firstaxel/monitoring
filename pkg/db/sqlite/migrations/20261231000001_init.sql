@@ -1,13 +1,13 @@
 -- +goose Up
 CREATE TABLE policies (
-    tenant_id TEXT PRIMARY KEY,
+    tenant_id TEXT PRIMARY KEY NOT NULL,
     config_json TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000000Z')
 );
 
 CREATE TABLE policy_versions (
-    id TEXT PRIMARY KEY,
+    id TEXT PRIMARY KEY NOT NULL,
     tenant_id TEXT NOT NULL,
     version INTEGER NOT NULL,
     config_json TEXT NOT NULL,
@@ -17,7 +17,7 @@ CREATE TABLE policy_versions (
 );
 
 CREATE TABLE runs (
-    id TEXT PRIMARY KEY,
+    id TEXT PRIMARY KEY NOT NULL,
     tenant_id TEXT NOT NULL,
     client_name TEXT NOT NULL,
     target_command TEXT NOT NULL,
@@ -27,7 +27,7 @@ CREATE TABLE runs (
 );
 
 CREATE TABLE actions (
-    id TEXT PRIMARY KEY,
+    id TEXT PRIMARY KEY NOT NULL,
     run_id TEXT NOT NULL REFERENCES runs (id) ON DELETE CASCADE,
     seq_num INTEGER NOT NULL,
     tool_name TEXT NOT NULL,
@@ -45,7 +45,7 @@ CREATE TABLE actions (
 );
 
 CREATE TABLE advisory_locks (
-    lock_key INTEGER PRIMARY KEY,
+    lock_key INTEGER PRIMARY KEY NOT NULL,
     owner_id TEXT NOT NULL,
     acquired_at TEXT NOT NULL,
     expires_at TEXT NOT NULL

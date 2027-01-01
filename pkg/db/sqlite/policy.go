@@ -49,7 +49,10 @@ type PolicyRepo struct {
 var _ service.PolicyRepository = (*PolicyRepo)(nil)
 
 // InTx runs fn inside an immediate SQLite transaction using a
-// transaction-scoped policysqlc.Querier.
+// transaction-scoped policysqlc.Querier. Because the store uses a single pooled
+// connection (MaxOpenConns(1)), callbacks must only invoke methods on the
+// passed transaction-scoped Querier (not outer store methods or
+// TryAdvisoryLock).
 func (r *PolicyRepo) InTx(ctx context.Context, fn func(policysqlc.Querier) error) error {
 	if r == nil || r.store == nil {
 		return errors.New("sqlite: policy repository store is nil")
