@@ -6,6 +6,7 @@ package journaldb
 
 import (
 	"context"
+	"embed"
 	"errors"
 	"fmt"
 	"strings"
@@ -17,6 +18,11 @@ import (
 	"github.com/firstaxel/monitoring/pkg/db"
 	journalsqlc "github.com/firstaxel/monitoring/pkg/db/journal/sqlc"
 )
+
+// Migrations embeds the SQL migration files for the journal_db schema.
+//
+//go:embed migrations/*.sql
+var Migrations embed.FS
 
 const cleanupTimeout = 5 * time.Second
 

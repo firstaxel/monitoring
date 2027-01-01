@@ -1,128 +1,176 @@
-# monitoring
+# agent-undo
 
-## Setup
+A fail-closed MCP (Model Context Protocol) tool-call firewall, pre-state snapshotter, and deterministic rollback engine for AI agents.
 
-**Prerequisites:**
+Run `agent-undo` locally with zero external dependencies using its embedded pure-Go SQLite journal (`~/.local/share/agent-undo/undo.db`), or self-host the `monitoring` API server with PostgreSQL.
 
-- [Go 1.27+](https://go.dev/dl/). Development tools run through `go run` at pinned versions.
-- [Docker](https://docs.docker.com/get-docker/) for the container and bundled database targets.
+## 60-Second Local Quickstart (SQLite, Zero Server)
 
-1. Wire your services and routes in `cmd/monitoring/main.go`
-1. Add migrations with `make migrate-new name=<name>`, queries to `pkg/db/queries/`, then run `make generate`
-1. Copy and configure your environment:
+### 1. Build or install
+
+```bash
+go install ./cmd/agent-undo
+# or build into ./bin/agent-undo
+make build-cli
+```
+
+### 2. Initialize a fail-closed policy & client snippets
+
+```bash
+agent-undo init
+```
+
+This creates a starter `./policy.json` (`default_classification: "IRREVERSIBLE"`, filesystem snapshots scoped to `allowed_roots: ["."]`) if one does not already exist, and prints ready-to-paste MCP client snippets.
+
+### 3. Wrap any stdio MCP server
+
+```bash
+agent-undo proxy --policy ./policy.json -- npx -y @modelcontextprotocol/server-filesystem .
+```
+
+All `tools/call` frames are classified in-flight:
+
+- `READ_ONLY` calls pass straight through.
+- `REVERSIBLE` calls are snapshotted before execution and journaled with an inverse plan (or run with `--dry-run` to snapshot without forwarding).
+- `IRREVERSIBLE` calls are blocked before reaching the downstream server.
+
+By default, runs and snapshots are stored locally in `~/.local/share/agent-undo/undo.db` (override with `--db <path>` or `AGENT_UNDO_DB_PATH`).
+
+### 4. Inspect and roll back runs
+
+```bash
+# List recent runs
+agent-undo runs
+
+# Inspect actions, snapshots, and inverse plans for a run
+agent-undo inspect <run_id>
+
+# Roll back an entire run (or roll back actions after sequence N)
+agent-undo rollback <run_id>
+agent-undo rollback <run_id> --to-seq 3
+```
+
+## MCP Client Setup
+
+Run `agent-undo init` to print snippets customized to your policy path, or paste one of the configurations below.
+
+### Claude Code (`.mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "agent-undo",
+      "args": [
+        "proxy",
+        "--client", "claude-code",
+        "--policy", "./policy.json",
+        "--",
+        "npx", "-y", "@modelcontextprotocol/server-filesystem", "."
+      ]
+    }
+  }
+}
+```
+
+### Claude Desktop (`claude_desktop_config.json`)
+
+Desktop apps do not inherit a project working directory. Replace `"."` in `policy.json`'s `filesystem.allowed_roots` with your absolute workspace directory (matching the path passed to `@modelcontextprotocol/server-filesystem`).
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "agent-undo",
+      "args": [
+        "proxy",
+        "--client", "claude-desktop",
+        "--policy", "/absolute/path/to/policy.json",
+        "--",
+        "npx", "-y", "@modelcontextprotocol/server-filesystem", "/absolute/path/to/workspace"
+      ]
+    }
+  }
+}
+```
+
+### Cursor (`.cursor/mcp.json`)
+
+Desktop apps do not inherit a project working directory. Replace `"."` in `policy.json`'s `filesystem.allowed_roots` with your absolute workspace directory (matching the path passed to `@modelcontextprotocol/server-filesystem`).
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "agent-undo",
+      "args": [
+        "proxy",
+        "--client", "cursor",
+        "--policy", "/absolute/path/to/policy.json",
+        "--",
+        "npx", "-y", "@modelcontextprotocol/server-filesystem", "/absolute/path/to/workspace"
+      ]
+    }
+  }
+}
+```
+
+## Self-Hosted PostgreSQL & API Server
+
+For multi-instance deployments or remote Connect/HTTP journal & policy management, run the `monitoring` server backed by PostgreSQL:
 
 ```bash
 cp .env.example .env
+# Start PostgreSQL + server with embedded auto-migrations enabled
+AUTO_MIGRATE=true docker compose up -d --build
+# or with kiri:
+AUTO_MIGRATE=true kiri compose up -d --build
 ```
 
-## Running
+When `DATABASE_URL` / `JOURNAL_DATABASE_URL` (and `POLICY_DATABASE_URL` for `proxy`) are set, `agent-undo` automatically connects to PostgreSQL unless `--db <path>` is explicitly passed.
 
-Optionally start the bundled PostgreSQL on localhost:5432:
+### Manual database setup (without Compose)
 
 ```bash
-make db
+make db       # start PostgreSQL on localhost:5433
+make migrate  # apply policy_db and journal_db migrations
+make dev      # run cmd/monitoring
 ```
-
-Locally:
-
-```bash
-make dev
-```
-
-With Docker Compose:
-
-```bash
-make up     # build and start in the background
-make watch  # or: hot reload on file changes
-```
-
-The entrypoint runs the HTTP server until it receives `SIGINT` or `SIGTERM`, then shuts down gracefully within `SHUTDOWN_TIMEOUT`.
-
-## Project Structure
-
-| Path              | Purpose                                                                |
-| ----------------- | ---------------------------------------------------------------------- |
-| `cmd/monitoring/` | entrypoint: config, dependencies, HTTP server                          |
-| `pkg/apperr/`     | application error types and sentinels                                  |
-| `pkg/cycle/`      | thread-safe round-robin file-backed line rotation                      |
-| `pkg/db/`         | PostgreSQL pool, sqlc queries, transactions, advisory locks, pg errors |
-| `pkg/env/`        | .env loader and struct-tag config parsing                              |
-| `pkg/handler/`    | HTTP handlers, liveness and readiness probes                           |
-| `pkg/log/`        | slog with tint/JSON output and request-scoped context values           |
-| `pkg/middleware/` | request ID, request logging, panic recovery                            |
-| `pkg/ptr/`        | nil-safe pointer helpers                                               |
-| `pkg/respond/`    | strict JSON request decoding and response helpers                      |
-| `pkg/retry/`      | exponential backoff with full jitter, `After` delays, and `DoValue`    |
-| `pkg/service/`    | business logic behind consumer-defined interfaces                      |
-| `pkg/state/`      | file-backed JSON state with locking and atomic saves                   |
-| `pkg/worker/`     | bounded-concurrency primitives (fail-fast and continue-on-error)       |
-| `Dockerfile`      | multi-stage: dev, builder (multi-arch), production (Alpine, non-root)  |
-| `compose.yaml`    | app and PostgreSQL with docker compose watch                           |
-| `Makefile`        | run `make` to list targets                                             |
-
-## Development
-
-| Command         | Description                           |
-| --------------- | ------------------------------------- |
-| `make dev`      | Run the application                   |
-| `make build`    | Compile the binary to `bin/monitoring`  |
-| `make lint`     | Static analysis via golangci-lint     |
-| `make format`   | Format with gofmt and goimports       |
-| `make fix`      | Modernize code via `go fix`           |
-| `make test`     | Run tests with the race detector      |
-| `make generate` | Run code generation (`sqlc generate`) |
-
-### Database
-
-| Command                        | Description                            |
-| ------------------------------ | -------------------------------------- |
-| `make db`                      | Start PostgreSQL only (localhost:5432) |
-| `make db-down`                 | Stop PostgreSQL                        |
-| `make migrate`                 | Apply migrations                       |
-| `make migrate-down`            | Roll back the last migration           |
-| `make migrate-new name=<name>` | Create a migration file                |
-
-To use an external database, set `DATABASE_URL` in `.env`.
-
-### Docker
-
-| Command      | Description                         |
-| ------------ | ----------------------------------- |
-| `make up`    | Build and start the stack           |
-| `make down`  | Stop the stack                      |
-| `make watch` | Hot reload via docker compose watch |
 
 ### HTTP Endpoints
 
-| Route              | Description                               |
-| ------------------ | ----------------------------------------- |
-| `GET /livez`       | Liveness: the process is serving requests |
-| `GET /readyz`      | Readiness: the database answers a ping    |
-| `GET /api/example` | Example handler backed by a sqlc query    |
-
-### Releases
-
-Pushing a `v*.*.*` tag runs the CI checks and publishes a GitHub Release with generated notes:
-
-```bash
-git tag v1.2.3
-git push origin v1.2.3
-```
+| Route | Description |
+| --- | --- |
+| `GET /livez` | Liveness: the process is serving requests |
+| `GET /readyz` | Readiness: policy and journal databases answer a ping |
 
 ## Configuration
 
-Configured via environment variables, loaded from `.env` when present. Process environment variables take precedence.
+Environment variables are loaded from `.env` when present (process environment takes precedence). See [`.env.example`](.env.example) for the full template.
 
-| Variable           | Required | Default | Description                                                                   |
-| ------------------ | -------- | ------- | ----------------------------------------------------------------------------- |
-| `LOG_LEVEL`        | No       | `info`  | `debug`, `info`, `warn`, `error`                                              |
-| `LOG_FORMAT`       | No       | `auto`  | `auto` (text on TTY, json otherwise), `text`, `json` |
-| `DATABASE_URL`     | Yes      | none    | PostgreSQL connection string                         |
-| `PORT`             | No       | `8080`  | HTTP server port                                     |
-| `READ_TIMEOUT`     | No       | `10s`   | Server read timeout                                  |
-| `WRITE_TIMEOUT`    | No       | `10s`   | Server write timeout                                 |
-| `SHUTDOWN_TIMEOUT` | No       | `10s`   | Graceful shutdown deadline                           |
+| Variable | Default | Description |
+| --- | --- | --- |
+| `AGENT_UNDO_DB_PATH` | `~/.local/share/agent-undo/undo.db` | Local SQLite path for `agent-undo` when PostgreSQL URLs are unset |
+| `DATABASE_URL` | none | Fallback PostgreSQL DSN for server and CLI |
+| `POLICY_DATABASE_URL` | `DATABASE_URL` | Policy database PostgreSQL DSN |
+| `JOURNAL_DATABASE_URL` | `DATABASE_URL` | Journal database PostgreSQL DSN |
+| `AUTO_MIGRATE` | `false` | Run embedded goose migrations on server startup |
+| `POLICY_FILE` | none | Startup JSON policy file path |
+| `TARGET_DATABASE_URL` | none | Optional PostgreSQL target DSN for the Postgres connector adapter |
+| `DEFAULT_TENANT_ID` | `00000000-0000-0000-0000-000000000000` | Default tenant UUID for CLI and single-tenant runs |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
+| `LOG_FORMAT` | `auto` | `auto`, `text`, `json` |
+| `PORT` | `8080` | HTTP server port |
+
+## Development
+
+```bash
+make format   # gofmt + goimports
+make lint     # golangci-lint
+make build    # compile bin/monitoring and bin/agent-undo
+make test     # run tests with -race
+```
 
 ## License
 
-[Elastic License 2.0](LICENSE)
+[Apache License 2.0](LICENSE)

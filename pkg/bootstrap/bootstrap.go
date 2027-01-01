@@ -25,10 +25,12 @@ type Config struct {
 	DatabaseURL        string        `env:"DATABASE_URL"`
 	PolicyDBURL        string        `env:"POLICY_DATABASE_URL"`
 	JournalDBURL       string        `env:"JOURNAL_DATABASE_URL"`
+	AutoMigrate        bool          `env:"AUTO_MIGRATE,default=false"`
 	DefaultTenantID    string        `env:"DEFAULT_TENANT_ID,default=00000000-0000-0000-0000-000000000000"`
 	CORSAllowedOrigins string        `env:"CORS_ALLOWED_ORIGINS"`
 	TargetDatabaseURL  string        `env:"TARGET_DATABASE_URL"`
 	PolicyFile         string        `env:"POLICY_FILE"`
+	AgentUndoDBPath    string        `env:"AGENT_UNDO_DB_PATH"`
 	Port               string        `env:"PORT,default=8080"`
 	ReadTimeout        time.Duration `env:"READ_TIMEOUT,default=10s"`
 	WriteTimeout       time.Duration `env:"WRITE_TIMEOUT,default=10s"`
