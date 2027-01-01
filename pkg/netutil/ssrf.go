@@ -29,9 +29,20 @@ const (
 var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),          // RFC 1122 "this host on this network".
 	netip.MustParsePrefix("100.64.0.0/10"),      // RFC 6598 carrier-grade NAT.
+	netip.MustParsePrefix("192.0.0.0/24"),       // RFC 6890 IETF protocol assignments.
+	netip.MustParsePrefix("192.0.2.0/24"),       // RFC 5737 TEST-NET-1 documentation.
+	netip.MustParsePrefix("198.18.0.0/15"),      // RFC 2544 benchmarking.
+	netip.MustParsePrefix("198.51.100.0/24"),    // RFC 5737 TEST-NET-2 documentation.
+	netip.MustParsePrefix("203.0.113.0/24"),     // RFC 5737 TEST-NET-3 documentation.
 	netip.MustParsePrefix("240.0.0.0/4"),        // Reserved and limited broadcast (255.255.255.255).
 	netip.MustParsePrefix("255.255.255.255/32"), // Limited broadcast (explicit).
+	netip.MustParsePrefix("::ffff:0:0:0/96"),    // RFC 2765 IPv4-translated IPv6.
+	netip.MustParsePrefix("64:ff9b::/96"),       // RFC 6052 well-known NAT64.
+	netip.MustParsePrefix("64:ff9b:1::/48"),     // RFC 8215 local-use NAT64.
 	netip.MustParsePrefix("100::/64"),           // RFC 6666 discard-only IPv6.
+	netip.MustParsePrefix("2001::/32"),          // RFC 4380 Teredo tunneling.
+	netip.MustParsePrefix("2001:db8::/32"),      // RFC 3849 IPv6 documentation.
+	netip.MustParsePrefix("2002::/16"),          // RFC 3056 6to4 transition.
 }
 
 // ValidateIP rejects IP addresses that target local, private, link-local,

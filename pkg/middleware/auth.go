@@ -299,6 +299,11 @@ func (a *authInterceptor) authenticateAndAuthorize(
 	}
 
 	requestedOrgID := strings.TrimSpace(header.Get(HeaderOrgID))
+	if a.authorizer == nil && policyFound && policy.Access == AccessAuthenticated {
+		// User-scoped RPCs ignore X-Org-ID so a stale org selection does not
+		// block Logout, ListOrgs, CreateOrg, or AcceptInvitation.
+		requestedOrgID = ""
+	}
 
 	principal, err := a.auth.AuthenticateBearer(ctx, token, requestedOrgID)
 	if err != nil {

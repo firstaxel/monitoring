@@ -126,7 +126,7 @@ func (s *JournalService) InterceptCall(ctx context.Context, req InterceptRequest
 	case policy.Reversible:
 		dryRun := req.DryRun || runRow.DryRun
 
-		return s.interceptReversible(ctx, rid, toolName, matchedAdapter, args, decision, dryRun, forwardFn)
+		return s.interceptReversible(ctx, formatUUID(tid), rid, toolName, matchedAdapter, args, decision, dryRun, forwardFn)
 	default:
 		// Fail-closed: IRREVERSIBLE or any unrecognized classification is blocked.
 		return s.interceptIrreversible(ctx, rid, toolName, adapterName, args, decision)
@@ -235,6 +235,7 @@ func (s *JournalService) interceptReadOnly(
 
 func (s *JournalService) interceptReversible(
 	ctx context.Context,
+	tenantID string,
 	runID pgtype.UUID,
 	toolName string,
 	matchedAdapter adapter.ConnectorAdapter,
@@ -250,7 +251,7 @@ func (s *JournalService) interceptReversible(
 		return InterceptResult{}, validationError("forward function is required")
 	}
 
-	beforeState, err := matchedAdapter.CaptureBeforeState(ctx, toolName, args)
+	beforeState, err := matchedAdapter.CaptureBeforeState(adapter.WithOrgID(ctx, tenantID), toolName, args)
 	if err != nil {
 		reason := fmt.Sprintf("capture before-state failed: %v", err)
 
@@ -344,7 +345,7 @@ func (s *JournalService) interceptReversible(
 		}, nil
 	}
 
-	afterState, afterErr := matchedAdapter.CaptureAfterState(saveCtx, toolName, args, toolResult)
+	afterState, afterErr := matchedAdapter.CaptureAfterState(adapter.WithOrgID(saveCtx, tenantID), toolName, args, toolResult)
 	if afterErr != nil {
 		slog.WarnContext(saveCtx, "capture after-state failed; falling back to raw tool result",
 			slog.String("run_id", canonicalRunID),

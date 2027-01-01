@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/firstaxel/monitoring/pkg/apperr"
+	"github.com/firstaxel/monitoring/pkg/netutil"
 	"github.com/firstaxel/monitoring/pkg/policy"
 	"github.com/firstaxel/monitoring/pkg/retry"
 )
@@ -561,7 +562,9 @@ func (r *REST) doRequest(
 }
 
 func shouldRetryRESTError(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, netutil.ErrBlockedAddress) {
 		return false
 	}
 	if statusErr, ok := errors.AsType[*httpStatusError](err); ok {
