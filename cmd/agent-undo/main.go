@@ -35,6 +35,13 @@ const (
 	defaultInitPolicyPath = "./policy.json"
 )
 
+// Build metadata injected at release time via GoReleaser ldflags.
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
+
 func main() {
 	// Configure stderr logging before loading config or emitting any log line
 	// so os.Stdout stays strictly reserved for MCP JSON-RPC frames and CLI output.
@@ -65,7 +72,8 @@ func printUsage(w io.Writer, prog string) {
   %s runs [--limit N] [--offset N] [--tenant <uuid>] [--db <path>]
   %s inspect <run_id> [--tenant <uuid>] [--db <path>]
   %s rollback <run_id> [--to-seq N] [--tenant <uuid>] [--policy <path>] [--db <path>]
-`, prog, prog, prog, prog, prog)
+  %s version
+`, prog, prog, prog, prog, prog, prog)
 }
 
 // run dispatches the requested CLI subcommand with signal-aware cancellation.
@@ -82,6 +90,10 @@ func run(prog string, args []string) error {
 	switch subcmd {
 	case "help", "-h", "--help":
 		printUsage(os.Stderr, prog)
+
+		return nil
+	case "version", "-v", "--version":
+		_, _ = fmt.Fprintf(os.Stdout, "%s %s (commit %s, built %s)\n", prog, version, commit, date)
 
 		return nil
 	case "init":
@@ -398,9 +410,9 @@ func runProxy(ctx context.Context, config *bootstrap.Config, args []string) erro
 	}
 	defer closeDBs()
 
-	effectivePolicyPath := strings.TrimSpace(policyPath)
-	if effectivePolicyPath == "" {
-		effectivePolicyPath = config.PolicyFile
+	effectivePolicyPath, err := resolvePolicyPath(policyPath, config.PolicyFile)
+	if err != nil {
+		return err
 	}
 
 	startupEngine, err := bootstrap.LoadStartupPolicy(effectivePolicyPath)
@@ -692,9 +704,9 @@ func runRollback(ctx context.Context, prog string, config *bootstrap.Config, arg
 	}
 	defer closeBackend()
 
-	effectivePolicyPath := strings.TrimSpace(policyPath)
-	if effectivePolicyPath == "" {
-		effectivePolicyPath = config.PolicyFile
+	effectivePolicyPath, err := resolvePolicyPath(policyPath, config.PolicyFile)
+	if err != nil {
+		return err
 	}
 
 	startupEngine, err := bootstrap.LoadStartupPolicy(effectivePolicyPath)
@@ -938,6 +950,18 @@ func openSQLiteStore(ctx context.Context, config *bootstrap.Config, dbFlag strin
 	}
 
 	return store, closeStore, nil
+}
+
+func resolvePolicyPath(policyFlag, envPath string) (string, error) {
+	if candidate := strings.TrimSpace(policyFlag); candidate != "" {
+		return expandHomePath(candidate)
+	}
+
+	if candidate := strings.TrimSpace(envPath); candidate != "" {
+		return expandHomePath(candidate)
+	}
+
+	return "", nil
 }
 
 func resolveSQLitePath(dbFlag, envPath string) (string, error) {
