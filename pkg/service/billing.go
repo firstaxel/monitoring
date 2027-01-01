@@ -196,6 +196,18 @@ func WithBillingFlushBatchSize(size int32) BillingOption {
 	}
 }
 
+// WithStripeMeterEventName overrides the Stripe Billing Meter event name sent
+// for billing.MetricActionsIntercepted buckets while preserving canonical
+// usage_buckets.metric values and idempotency keys. Empty values retain
+// billing.MetricActionsIntercepted ("actions_intercepted").
+func WithStripeMeterEventName(name string) BillingOption {
+	return func(s *BillingService) {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			s.meterEventName = trimmed
+		}
+	}
+}
+
 // BillingService manages plans, subscriptions, Stripe Checkout/Portal sessions,
 // idempotent webhook processing, and hourly metered usage sync.
 type BillingService struct {
@@ -206,6 +218,7 @@ type BillingService struct {
 	bus              events.Bus
 	now              func() time.Time
 	flushBatchSize   int32
+	meterEventName   string
 }
 
 // NewBillingService constructs a BillingService backed by repo.
@@ -215,6 +228,7 @@ func NewBillingService(repo BillingRepository, opts ...BillingOption) *BillingSe
 		webhookTolerance: billing.DefaultWebhookTolerance,
 		now:              time.Now,
 		flushBatchSize:   defaultBillingFlushBatchSize,
+		meterEventName:   billing.MetricActionsIntercepted,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -531,8 +545,13 @@ func (s *BillingService) FlushUnsyncedUsage(ctx context.Context) (FlushUsageResu
 			idempotencyKey = fmt.Sprintf("%s:%d", idempotencyKey, bucket.SyncedCount)
 		}
 
+		eventName := bucket.Metric
+		if bucket.Metric == billing.MetricActionsIntercepted && s.meterEventName != "" {
+			eventName = s.meterEventName
+		}
+
 		if err := s.stripe.CreateMeterEvent(ctx, billing.MeterEventRequest{
-			EventName:        bucket.Metric,
+			EventName:        eventName,
 			StripeCustomerID: strings.TrimSpace(bucket.StripeCustomerID.String),
 			Value:            delta,
 			Timestamp:        periodUTC,
@@ -730,13 +749,31 @@ func (s *BillingService) applyCheckoutCompleted(
 		return "", fmt.Errorf("lookup plan %q: %w", planID, err)
 	}
 
-	if _, err := q.UpsertSubscription(ctx, billingsqlc.UpsertSubscriptionParams{
+	subID := strings.TrimSpace(obj.Subscription)
+	customerID := strings.TrimSpace(obj.Customer)
+
+	existing, err := q.GetSubscriptionWithPlanByOrg(ctx, orgUUID)
+	hasExisting := err == nil
+	if err != nil && !db.IsNotFound(err) {
+		return "", fmt.Errorf("lookup subscription for org %s: %w", formatUUID(orgUUID), err)
+	}
+
+	params := billingsqlc.UpsertSubscriptionParams{
 		OrgID:                orgUUID,
-		StripeCustomerID:     nullStringFromTrimmed(obj.Customer),
-		StripeSubscriptionID: nullStringFromTrimmed(obj.Subscription),
+		StripeCustomerID:     nullStringFromTrimmed(customerID),
+		StripeSubscriptionID: nullStringFromTrimmed(subID),
 		PlanID:               planID,
 		Status:               billing.SubscriptionStatusActive,
-	}); err != nil {
+	}
+
+	if hasExisting && subID != "" && existing.StripeSubscriptionID.Valid && strings.TrimSpace(existing.StripeSubscriptionID.String) == subID {
+		params.Status = existing.Status
+		params.CurrentPeriodStart = existing.CurrentPeriodStart
+		params.CurrentPeriodEnd = existing.CurrentPeriodEnd
+		params.CancelAtPeriodEnd = existing.CancelAtPeriodEnd
+	}
+
+	if _, err := q.UpsertSubscription(ctx, params); err != nil {
 		if db.IsUniqueViolation(err) {
 			return "", conflictError("stripe customer or subscription is already linked to another organization")
 		}

@@ -1065,25 +1065,37 @@ func (s *AuthService) Logout(ctx context.Context, req LogoutRequest) error {
 		}
 	}
 
+	userID := strings.TrimSpace(req.UserID)
+	var refreshRevoked int64
 	if rawRefresh != "" {
-		if _, err := s.repo.RevokeSessionByRefreshTokenHash(ctx, sha256Hex(rawRefresh)); err != nil {
+		uid, err := parseUUID("user_id", userID)
+		if err != nil {
+			return err
+		}
+
+		refreshRevoked, err = s.repo.RevokeSessionByRefreshTokenHash(ctx, authsqlc.RevokeSessionByRefreshTokenHashParams{
+			RefreshTokenHash: sha256Hex(rawRefresh),
+			UserID:           uid,
+		})
+		if err != nil {
 			return fmt.Errorf("revoke session by refresh token: %w", err)
 		}
 	}
 
 	invalidationKey := sidStr
-	if invalidationKey == "" && rawRefresh != "" {
+	if invalidationKey == "" && refreshRevoked > 0 {
 		invalidationKey = sha256Hex(rawRefresh)
 	}
-	userID := strings.TrimSpace(req.UserID)
-	publishBestEffort(ctx, s.eventBus(), "", events.SubjectAuthInvalidated, func(env events.Envelope) any {
-		return events.AuthInvalidatedEvent{
-			Envelope: env,
-			Kind:     "session",
-			Key:      invalidationKey,
-			UserID:   userID,
-		}
-	})
+	if invalidationKey != "" {
+		publishBestEffort(ctx, s.eventBus(), "", events.SubjectAuthInvalidated, func(env events.Envelope) any {
+			return events.AuthInvalidatedEvent{
+				Envelope: env,
+				Kind:     "session",
+				Key:      invalidationKey,
+				UserID:   userID,
+			}
+		})
+	}
 
 	slog.InfoContext(ctx, "session logged out",
 		slog.String("session_id", sidStr),

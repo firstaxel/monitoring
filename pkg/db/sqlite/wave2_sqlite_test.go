@@ -3,6 +3,7 @@ package sqlite_test
 import (
 	"bytes"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -11,6 +12,8 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	_ "modernc.org/sqlite"
 
+	"github.com/firstaxel/monitoring/pkg/adapter"
+	"github.com/firstaxel/monitoring/pkg/apperr"
 	"github.com/firstaxel/monitoring/pkg/db"
 	journalsqlc "github.com/firstaxel/monitoring/pkg/db/journal/sqlc"
 	policysqlc "github.com/firstaxel/monitoring/pkg/db/policy/sqlc"
@@ -268,5 +271,270 @@ func TestSnapshotsPrunedAtMigrationAndPruning(t *testing.T) {
 	remaining, err := repo.ListTenantIDsWithUnprunedSnapshots(ctx)
 	if err != nil || len(remaining) != 2 {
 		t.Fatalf("expected both tenantA (fresh) and tenantB remaining, got %+v err=%v", remaining, err)
+	}
+}
+
+func TestRemoteRollbackLeasesMultiReplica(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "leases.db")
+
+	storeA, err := sqlite.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open storeA: %v", err)
+	}
+	defer func() { _ = storeA.Close() }()
+
+	storeB, err := sqlite.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open storeB: %v", err)
+	}
+	defer func() { _ = storeB.Close() }()
+
+	cfg := policy.Config{DefaultClassification: policy.Irreversible}
+	engine, err := policy.New(cfg)
+	if err != nil {
+		t.Fatalf("policy.New: %v", err)
+	}
+	registry := adapter.NewRegistry(adapter.NewGeneric())
+
+	policyA := service.NewPolicyService(storeA.PolicyRepository(), engine, registry)
+	policyB := service.NewPolicyService(storeB.PolicyRepository(), engine, registry)
+
+	const shortTTL = 40 * time.Millisecond
+	replicaA := service.NewJournalService(storeA.JournalRepository(), policyA, registry, service.WithRollbackLeaseTTL(5*time.Minute))
+	replicaB := service.NewJournalService(storeB.JournalRepository(), policyB, registry, service.WithRollbackLeaseTTL(5*time.Minute))
+
+	tenantID := mustUUID(t).String()
+	run, err := replicaA.StartRun(ctx, service.StartRunRequest{
+		TenantID:      tenantID,
+		ClientName:    "agent-undo-cli",
+		TargetCommand: "mcp-server",
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+
+	act1, err := replicaA.RecordRemoteAction(ctx, service.RecordRemoteActionRequest{
+		TenantID:        tenantID,
+		RunID:           run.ID,
+		ToolName:        "write_file",
+		AdapterName:     "filesystem",
+		Classification:  string(policy.Reversible),
+		ArgumentsJSON:   []byte(`{"path":"a.txt"}`),
+		InversePlanJSON: []byte(`{"op":"delete","path":"a.txt"}`),
+		Status:          service.ActionStatusExecuted,
+	})
+	if err != nil {
+		t.Fatalf("RecordRemoteAction 1: %v", err)
+	}
+
+	act2, err := replicaA.RecordRemoteAction(ctx, service.RecordRemoteActionRequest{
+		TenantID:        tenantID,
+		RunID:           run.ID,
+		ToolName:        "write_file",
+		AdapterName:     "filesystem",
+		Classification:  string(policy.Reversible),
+		ArgumentsJSON:   []byte(`{"path":"b.txt"}`),
+		InversePlanJSON: []byte(`{"op":"delete","path":"b.txt"}`),
+		Status:          service.ActionStatusExecuted,
+	})
+	if err != nil {
+		t.Fatalf("RecordRemoteAction 2: %v", err)
+	}
+
+	readOnlyAct, err := replicaA.RecordRemoteAction(ctx, service.RecordRemoteActionRequest{
+		TenantID:       tenantID,
+		RunID:          run.ID,
+		ToolName:       "read_file",
+		AdapterName:    "filesystem",
+		Classification: string(policy.ReadOnly),
+		ArgumentsJSON:  []byte(`{"path":"a.txt"}`),
+		Status:         service.ActionStatusExecuted,
+	})
+	if err != nil {
+		t.Fatalf("RecordRemoteAction read_only: %v", err)
+	}
+
+	// (a) Replica A begins rollback; Replica B handles step reports and finish.
+	begin, err := replicaA.BeginRemoteRollback(ctx, service.BeginRemoteRollbackRequest{
+		TenantID: tenantID,
+		RunID:    run.ID,
+	})
+	if err != nil {
+		t.Fatalf("replicaA BeginRemoteRollback: %v", err)
+	}
+	if len(begin.Candidates) != 2 || begin.Candidates[0].ID != act2.ID || begin.Candidates[1].ID != act1.ID {
+		t.Fatalf("unexpected rollback candidates: %+v", begin.Candidates)
+	}
+
+	// (b) Concurrent BeginRemoteRollback on Replica B must return ErrConflict.
+	if _, err := replicaB.BeginRemoteRollback(ctx, service.BeginRemoteRollbackRequest{
+		TenantID: tenantID,
+		RunID:    run.ID,
+	}); !errors.Is(err, apperr.ErrConflict) {
+		t.Fatalf("expected ErrConflict for concurrent BeginRemoteRollback, got %v", err)
+	}
+
+	// Server-side RollbackRun on Replica B must also collide cleanly with ErrConflict.
+	if _, err := replicaB.RollbackRun(ctx, tenantID, run.ID); !errors.Is(err, apperr.ErrConflict) {
+		t.Fatalf("expected ErrConflict for server-side RollbackRun during active remote lease, got %v", err)
+	}
+
+	// CompleteRun on Replica B must not overwrite ACTIVE run status while lease is active.
+	completedDuringLease, err := replicaB.CompleteRun(ctx, tenantID, run.ID)
+	if err != nil {
+		t.Fatalf("CompleteRun during active lease: %v", err)
+	}
+	if completedDuringLease.Status != service.RunStatusActive {
+		t.Fatalf("expected run to remain ACTIVE during remote rollback lease, got %q", completedDuringLease.Status)
+	}
+
+	// Read-only action cannot be reported as a rollback step.
+	if _, err := replicaB.ReportRemoteRollbackStep(ctx, service.ReportRemoteRollbackStepRequest{
+		TenantID:   tenantID,
+		RunID:      run.ID,
+		LeaseToken: begin.LeaseToken,
+		ActionID:   readOnlyAct.ID,
+		Status:     service.RollbackStepRolledBack,
+	}); !errors.Is(err, apperr.ErrValidation) {
+		t.Fatalf("expected ErrValidation for read-only action step, got %v", err)
+	}
+
+	// Replica B reports act2 ROLLED_BACK.
+	step2, err := replicaB.ReportRemoteRollbackStep(ctx, service.ReportRemoteRollbackStepRequest{
+		TenantID:   tenantID,
+		RunID:      run.ID,
+		LeaseToken: begin.LeaseToken,
+		ActionID:   act2.ID,
+		Status:     service.RollbackStepRolledBack,
+	})
+	if err != nil {
+		t.Fatalf("replicaB ReportRemoteRollbackStep act2: %v", err)
+	}
+	if step2.Step.Status != service.RollbackStepRolledBack || !step2.LeaseExpiresAt.After(time.Now().UTC().Add(-time.Second)) {
+		t.Fatalf("unexpected step2 result: %+v", step2)
+	}
+
+	// Duplicate report for act2 returns ErrConflict.
+	if _, err := replicaB.ReportRemoteRollbackStep(ctx, service.ReportRemoteRollbackStepRequest{
+		TenantID:   tenantID,
+		RunID:      run.ID,
+		LeaseToken: begin.LeaseToken,
+		ActionID:   act2.ID,
+		Status:     service.RollbackStepRolledBack,
+	}); !errors.Is(err, apperr.ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate step report, got %v", err)
+	}
+
+	// Replica B reports act1 ROLLED_BACK and finishes the rollback.
+	if _, err := replicaB.ReportRemoteRollbackStep(ctx, service.ReportRemoteRollbackStepRequest{
+		TenantID:   tenantID,
+		RunID:      run.ID,
+		LeaseToken: begin.LeaseToken,
+		ActionID:   act1.ID,
+		Status:     service.RollbackStepRolledBack,
+	}); err != nil {
+		t.Fatalf("replicaB ReportRemoteRollbackStep act1: %v", err)
+	}
+
+	finish, err := replicaB.FinishRemoteRollback(ctx, service.FinishRemoteRollbackRequest{
+		TenantID:   tenantID,
+		RunID:      run.ID,
+		LeaseToken: begin.LeaseToken,
+	})
+	if err != nil {
+		t.Fatalf("replicaB FinishRemoteRollback: %v", err)
+	}
+	if finish.RunStatus != service.RunStatusRolledBack || finish.RolledBackCount != 2 || finish.SkippedCount != 0 {
+		t.Fatalf("unexpected finish result: %+v", finish)
+	}
+
+	// Finished lease cannot be reused.
+	if _, err := replicaA.FinishRemoteRollback(ctx, service.FinishRemoteRollbackRequest{
+		TenantID:   tenantID,
+		RunID:      run.ID,
+		LeaseToken: begin.LeaseToken,
+	}); !errors.Is(err, apperr.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for already-finished lease, got %v", err)
+	}
+
+	// (c) Expired lease is rejected on step report and automatically reclaimed by Replica B.
+	shortReplicaA := service.NewJournalService(storeA.JournalRepository(), policyA, registry, service.WithRollbackLeaseTTL(shortTTL))
+	shortReplicaB := service.NewJournalService(storeB.JournalRepository(), policyB, registry, service.WithRollbackLeaseTTL(5*time.Minute))
+
+	run2, err := shortReplicaA.StartRun(ctx, service.StartRunRequest{
+		TenantID:      tenantID,
+		ClientName:    "agent-undo-cli",
+		TargetCommand: "mcp-server",
+	})
+	if err != nil {
+		t.Fatalf("StartRun 2: %v", err)
+	}
+	run2Act, err := shortReplicaA.RecordRemoteAction(ctx, service.RecordRemoteActionRequest{
+		TenantID:        tenantID,
+		RunID:           run2.ID,
+		ToolName:        "write_file",
+		AdapterName:     "filesystem",
+		Classification:  string(policy.Reversible),
+		ArgumentsJSON:   []byte(`{"path":"c.txt"}`),
+		InversePlanJSON: []byte(`{"op":"delete","path":"c.txt"}`),
+		Status:          service.ActionStatusExecuted,
+	})
+	if err != nil {
+		t.Fatalf("RecordRemoteAction run2: %v", err)
+	}
+
+	expiredBegin, err := shortReplicaA.BeginRemoteRollback(ctx, service.BeginRemoteRollbackRequest{
+		TenantID: tenantID,
+		RunID:    run2.ID,
+	})
+	if err != nil {
+		t.Fatalf("BeginRemoteRollback short TTL: %v", err)
+	}
+
+	time.Sleep(shortTTL + 30*time.Millisecond)
+
+	if _, err := shortReplicaB.ReportRemoteRollbackStep(ctx, service.ReportRemoteRollbackStepRequest{
+		TenantID:   tenantID,
+		RunID:      run2.ID,
+		LeaseToken: expiredBegin.LeaseToken,
+		ActionID:   run2Act.ID,
+		Status:     service.RollbackStepRolledBack,
+	}); !errors.Is(err, apperr.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for expired lease step report, got %v", err)
+	}
+
+	reclaimed, err := shortReplicaB.BeginRemoteRollback(ctx, service.BeginRemoteRollbackRequest{
+		TenantID: tenantID,
+		RunID:    run2.ID,
+	})
+	if err != nil {
+		t.Fatalf("expected Replica B to reclaim expired lease, got %v", err)
+	}
+	if reclaimed.LeaseToken == expiredBegin.LeaseToken {
+		t.Fatalf("expected new lease token after reclamation, got same %q", reclaimed.LeaseToken)
+	}
+
+	// Report skipped client-only step and verify PARTIAL_ROLLBACK + SkippedCount=1.
+	if _, err := shortReplicaA.ReportRemoteRollbackStep(ctx, service.ReportRemoteRollbackStepRequest{
+		TenantID:   tenantID,
+		RunID:      run2.ID,
+		LeaseToken: reclaimed.LeaseToken,
+		ActionID:   run2Act.ID,
+		Status:     service.RollbackStepSkippedClientOnly,
+	}); err != nil {
+		t.Fatalf("ReportRemoteRollbackStep skipped client only: %v", err)
+	}
+
+	partialFinish, err := shortReplicaB.FinishRemoteRollback(ctx, service.FinishRemoteRollbackRequest{
+		TenantID:   tenantID,
+		RunID:      run2.ID,
+		LeaseToken: reclaimed.LeaseToken,
+	})
+	if err != nil {
+		t.Fatalf("FinishRemoteRollback partial: %v", err)
+	}
+	if partialFinish.RunStatus != service.RunStatusPartialRollback || partialFinish.SkippedCount != 1 || partialFinish.RolledBackCount != 0 {
+		t.Fatalf("unexpected partial finish result: %+v", partialFinish)
 	}
 }

@@ -276,11 +276,6 @@ func run() error {
 		service.WithQuotaEnforcer(quotaEnforcer),
 		service.WithDisableServerLocalAdapters(multiTenantLocked),
 	)
-	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-		defer cancel()
-		journalSvc.CloseRollbackLeases(shutdownCtx)
-	}()
 
 	internalAuth := middleware.InternalAuthInterceptor(cfg.InternalAuthSecret, authMode, cfg.DefaultTenantID)
 	handlerOpts := connect.WithInterceptors(tel.ConnectInterceptor(), internalAuth)

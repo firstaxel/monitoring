@@ -134,6 +134,9 @@ func run() error {
 		middleware.WithInternalOnlyProcedures(
 			policyv1connect.PolicyServiceResolveConnectorSecretProcedure,
 		),
+		middleware.WithInternalProcedureCallers(map[string][]string{
+			policyv1connect.PolicyServiceResolveConnectorSecretProcedure: {"journal"},
+		}),
 	)
 
 	router := bootstrap.NewServiceRouter(tel, policyDB)

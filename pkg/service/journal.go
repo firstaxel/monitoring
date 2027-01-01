@@ -11,6 +11,7 @@ import (
 	"time"
 
 	null "github.com/aarondl/null/v9"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/firstaxel/monitoring/pkg/adapter"
 	"github.com/firstaxel/monitoring/pkg/db"
@@ -165,8 +166,6 @@ type JournalService struct {
 	busMu sync.RWMutex
 	bus   events.Bus
 
-	leaseMu          sync.Mutex
-	rollbackLeases   map[string]*rollbackLease
 	rollbackLeaseTTL time.Duration
 
 	subMu          sync.RWMutex
@@ -247,7 +246,6 @@ func NewJournalService(repo JournalRepository, policies PolicyProvider, adapters
 		adapters:         adapters,
 		notifier:         notifier,
 		instanceID:       instanceID,
-		rollbackLeases:   make(map[string]*rollbackLease),
 		rollbackLeaseTTL: defaultRollbackLeaseTTL,
 		subscribers:      make(map[string]map[chan RunEvent]struct{}),
 	}
@@ -477,6 +475,34 @@ func (s *JournalService) CompleteRun(ctx context.Context, tenantID, runID string
 			)
 		}
 	}()
+
+	hasLease, err := s.repo.HasActiveRollbackLeaseForRun(ctx, journalsqlc.HasActiveRollbackLeaseForRunParams{
+		RunID:     rid,
+		ExpiresAt: pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true},
+	})
+	if err != nil {
+		return Run{}, fmt.Errorf("check active rollback lease: %w", err)
+	}
+	if hasLease {
+		current, getErr := s.repo.GetRun(ctx, journalsqlc.GetRunParams{
+			ID:       rid,
+			TenantID: tid,
+		})
+		if getErr != nil {
+			if db.IsNotFound(getErr) {
+				return Run{}, notFoundError("run not found")
+			}
+
+			return Run{}, fmt.Errorf("get run while remote rollback lease is active: %w", getErr)
+		}
+
+		slog.InfoContext(ctx, "skipping run completion while remote rollback lease is active",
+			slog.String("run_id", canonicalRunID),
+			slog.String("tenant_id", formatUUID(tid)),
+		)
+
+		return s.hydrateRun(ctx, current), nil
+	}
 
 	current, err := s.repo.GetRun(ctx, journalsqlc.GetRunParams{
 		ID:       rid,

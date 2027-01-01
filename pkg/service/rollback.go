@@ -2,13 +2,10 @@ package service
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"fmt"
 	"hash/fnv"
 	"log/slog"
 	"strings"
-	"sync"
 	"time"
 
 	null "github.com/aarondl/null/v9"
@@ -18,14 +15,13 @@ import (
 	"github.com/firstaxel/monitoring/pkg/db"
 	journalsqlc "github.com/firstaxel/monitoring/pkg/db/journal/sqlc"
 	"github.com/firstaxel/monitoring/pkg/events"
+	"github.com/firstaxel/monitoring/pkg/policy"
 )
 
 const (
 	clientOnlyFilesystemAdapter = "filesystem"
 	skipClientOnlyMessage       = "skipped client-local filesystem action on server; roll back locally with agent-undo rollback --server"
 	defaultRollbackLeaseTTL     = 5 * time.Minute
-	rollbackLeaseBusyRetry      = 10 * time.Second
-	rollbackLeaseTokenBytes     = 32
 	defaultRollbackStepErr      = "rollback step failed"
 )
 
@@ -72,27 +68,6 @@ type FinishRemoteRollbackRequest struct {
 	LeaseToken   string
 	Aborted      bool
 	ErrorMessage *string
-}
-
-type rollbackLease struct {
-	token           string
-	tenantID        pgtype.UUID
-	runID           pgtype.UUID
-	initialStatus   string
-	currentStatus   string
-	targetSeq       *int32
-	candidates      map[string]journalsqlc.Action
-	reported        map[string]bool
-	unlock          func() error
-	expiresAt       time.Time
-	timer           *time.Timer
-	mu              sync.Mutex
-	inFlight        bool
-	closed          bool
-	rolledBackCount int32
-	skippedCount    int32
-	failedCount     int32
-	lastError       *string
 }
 
 // RollbackStepResult records the outcome of rolling back a single action.
@@ -183,6 +158,17 @@ func (s *JournalService) rollback(ctx context.Context, tenantID, runID string, t
 			)
 		}
 	}()
+
+	hasLease, err := s.repo.HasActiveRollbackLeaseForRun(ctx, journalsqlc.HasActiveRollbackLeaseForRunParams{
+		RunID:     rid,
+		ExpiresAt: pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true},
+	})
+	if err != nil {
+		return RollbackResult{}, fmt.Errorf("check active rollback lease: %w", err)
+	}
+	if hasLease {
+		return RollbackResult{}, conflictError("rollback already in progress for this run")
+	}
 
 	candidates, err := s.listRollbackCandidates(ctx, rid, targetSeq)
 	if err != nil {
@@ -344,8 +330,12 @@ func (s *JournalService) rollback(ctx context.Context, tenantID, runID string, t
 }
 
 func (s *JournalService) listRollbackCandidates(ctx context.Context, runID pgtype.UUID, targetSeq *int32) ([]journalsqlc.Action, error) {
+	return listRollbackCandidatesWithQuerier(ctx, s.repo, runID, targetSeq)
+}
+
+func listRollbackCandidatesWithQuerier(ctx context.Context, q journalsqlc.Querier, runID pgtype.UUID, targetSeq *int32) ([]journalsqlc.Action, error) {
 	if targetSeq == nil {
-		candidates, err := s.repo.ListRollbackCandidates(ctx, runID)
+		candidates, err := q.ListRollbackCandidates(ctx, runID)
 		if err != nil {
 			return nil, fmt.Errorf("list rollback candidates: %w", err)
 		}
@@ -353,7 +343,7 @@ func (s *JournalService) listRollbackCandidates(ctx context.Context, runID pgtyp
 		return candidates, nil
 	}
 
-	candidates, err := s.repo.ListRollbackCandidatesAfterSeq(ctx, journalsqlc.ListRollbackCandidatesAfterSeqParams{
+	candidates, err := q.ListRollbackCandidatesAfterSeq(ctx, journalsqlc.ListRollbackCandidatesAfterSeqParams{
 		RunID:  runID,
 		SeqNum: *targetSeq,
 	})
@@ -434,9 +424,9 @@ func (s *JournalService) recordRollbackFailure(
 	return result, nil
 }
 
-// BeginRemoteRollback acquires the run's rollback advisory lock, registers an
-// inactivity-bounded rollback lease, and returns the ordered rollback
-// candidates so a remote CLI client can execute local inverse plans. Quota is
+// BeginRemoteRollback persists an inactivity-bounded remote rollback lease in
+// journal_db and returns the ordered rollback candidates so a remote CLI client
+// can execute local inverse plans against any journal service replica. Quota is
 // intentionally never checked here.
 func (s *JournalService) BeginRemoteRollback(ctx context.Context, req BeginRemoteRollbackRequest) (BeginRemoteRollbackResult, error) {
 	tid, err := parseUUID("tenant_id", req.TenantID)
@@ -453,88 +443,92 @@ func (s *JournalService) BeginRemoteRollback(ctx context.Context, req BeginRemot
 		return BeginRemoteRollbackResult{}, validationError("target_seq_num must not be negative")
 	}
 
-	runRow, err := s.repo.GetRun(ctx, journalsqlc.GetRunParams{
-		ID:       rid,
-		TenantID: tid,
-	})
-	if err != nil {
-		if db.IsNotFound(err) {
-			return BeginRemoteRollbackResult{}, notFoundError("run not found")
-		}
-
-		return BeginRemoteRollbackResult{}, fmt.Errorf("get run for remote rollback: %w", err)
-	}
-
 	canonicalRunID := formatUUID(rid)
 
 	unlock, locked, err := s.repo.TryAdvisoryLock(ctx, rollbackLockKey(rid))
 	if err != nil {
 		return BeginRemoteRollbackResult{}, fmt.Errorf("acquire rollback lock: %w", err)
 	}
-
 	if !locked {
 		return BeginRemoteRollbackResult{}, conflictError("rollback already in progress for this run")
 	}
+	defer releaseRollbackAdvisoryLock(ctx, canonicalRunID, unlock)
 
-	candidates, err := s.listRollbackCandidates(ctx, rid, req.TargetSeq)
+	leaseID, err := newUUID()
 	if err != nil {
-		releaseRollbackAdvisoryLock(ctx, canonicalRunID, unlock)
-
 		return BeginRemoteRollbackResult{}, err
 	}
 
-	token, err := newLeaseToken()
-	if err != nil {
-		releaseRollbackAdvisoryLock(ctx, canonicalRunID, unlock)
-
-		return BeginRemoteRollbackResult{}, err
-	}
-
-	candidateMap := make(map[string]journalsqlc.Action, len(candidates))
-	actions := make([]Action, 0, len(candidates))
-
-	for _, c := range candidates {
-		act := actionFromRow(c)
-		candidateMap[act.ID] = c
-		actions = append(actions, act)
-	}
-
-	var targetSeqCopy *int32
+	var targetSeq null.Int64
 	if req.TargetSeq != nil {
-		targetSeqCopy = new(*req.TargetSeq)
+		targetSeq = null.Int64From(int64(*req.TargetSeq))
 	}
 
-	ttl := s.effectiveRollbackLeaseTTL()
-	expiresAt := time.Now().UTC().Add(ttl)
+	now := time.Now().UTC()
+	expiresAt := now.Add(s.effectiveRollbackLeaseTTL())
 
-	lease := &rollbackLease{
-		token:         token,
-		tenantID:      tid,
-		runID:         rid,
-		initialStatus: runRow.Status,
-		currentStatus: runRow.Status,
-		targetSeq:     targetSeqCopy,
-		candidates:    candidateMap,
-		reported:      make(map[string]bool, len(candidates)),
-		unlock:        unlock,
-		expiresAt:     expiresAt,
+	var (
+		runRow     journalsqlc.Run
+		candidates []journalsqlc.Action
+		leaseRow   journalsqlc.RollbackLease
+	)
+
+	if err := s.repo.InTx(ctx, func(q journalsqlc.Querier) error {
+		var txErr error
+		runRow, txErr = q.GetRun(ctx, journalsqlc.GetRunParams{
+			ID:       rid,
+			TenantID: tid,
+		})
+		if txErr != nil {
+			if db.IsNotFound(txErr) {
+				return notFoundError("run not found")
+			}
+
+			return fmt.Errorf("get run for remote rollback: %w", txErr)
+		}
+
+		if _, txErr = q.DeleteExpiredRollbackLeasesForRun(ctx, journalsqlc.DeleteExpiredRollbackLeasesForRunParams{
+			RunID:     rid,
+			ExpiresAt: pgtype.Timestamptz{Time: now, Valid: true},
+		}); txErr != nil {
+			return fmt.Errorf("delete expired rollback leases: %w", txErr)
+		}
+
+		leaseRow, txErr = q.CreateRollbackLease(ctx, journalsqlc.CreateRollbackLeaseParams{
+			LeaseID:   leaseID,
+			RunID:     rid,
+			TenantID:  tid,
+			TargetSeq: targetSeq,
+			ExpiresAt: pgtype.Timestamptz{Time: expiresAt, Valid: true},
+		})
+		if txErr != nil {
+			if db.IsNotFound(txErr) || db.IsUniqueViolation(txErr) {
+				return conflictError("rollback already in progress for this run")
+			}
+
+			return fmt.Errorf("create rollback lease: %w", txErr)
+		}
+
+		candidates, txErr = listRollbackCandidatesWithQuerier(ctx, q, rid, req.TargetSeq)
+
+		return txErr
+	}); err != nil {
+		return BeginRemoteRollbackResult{}, err
 	}
 
-	s.leaseMu.Lock()
-	if s.rollbackLeases == nil {
-		s.rollbackLeases = make(map[string]*rollbackLease)
+	actions := make([]Action, 0, len(candidates))
+	for _, c := range candidates {
+		actions = append(actions, actionFromRow(c))
 	}
-	lease.timer = time.AfterFunc(ttl, func() {
-		s.expireRollbackLease(token)
-	})
-	s.rollbackLeases[token] = lease
-	s.leaseMu.Unlock()
+
+	token := formatUUID(leaseRow.LeaseID)
+	finalExpiresAt := timestampToTime(leaseRow.ExpiresAt)
 
 	slog.InfoContext(ctx, "remote rollback lease acquired",
 		slog.String("run_id", canonicalRunID),
 		slog.String("tenant_id", formatUUID(tid)),
 		slog.Int("candidate_count", len(actions)),
-		slog.Time("lease_expires_at", expiresAt),
+		slog.Time("lease_expires_at", finalExpiresAt),
 	)
 
 	return BeginRemoteRollbackResult{
@@ -542,13 +536,13 @@ func (s *JournalService) BeginRemoteRollback(ctx context.Context, req BeginRemot
 		RunID:          canonicalRunID,
 		RunStatus:      runRow.Status,
 		Candidates:     actions,
-		LeaseExpiresAt: expiresAt,
+		LeaseExpiresAt: finalExpiresAt,
 	}, nil
 }
 
-// ReportRemoteRollbackStep validates the caller's rollback lease, persists the
-// outcome for a single candidate action, publishes a WatchRun action event, and
-// refreshes the lease inactivity timer.
+// ReportRemoteRollbackStep validates and extends the persistent rollback lease,
+// persists the outcome for a single candidate action, and publishes WatchRun
+// events. Because lease state lives in journal_db, any replica may handle it.
 func (s *JournalService) ReportRemoteRollbackStep(ctx context.Context, req ReportRemoteRollbackStepRequest) (ReportRemoteRollbackStepResult, error) {
 	tid, err := parseUUID("tenant_id", req.TenantID)
 	if err != nil {
@@ -560,9 +554,9 @@ func (s *JournalService) ReportRemoteRollbackStep(ctx context.Context, req Repor
 		return ReportRemoteRollbackStepResult{}, err
 	}
 
-	token := strings.TrimSpace(req.LeaseToken)
-	if token == "" {
-		return ReportRemoteRollbackStepResult{}, validationError("lease_token is required")
+	leaseID, err := parseLeaseToken(req.LeaseToken)
+	if err != nil {
+		return ReportRemoteRollbackStepResult{}, err
 	}
 
 	aid, err := parseUUID("action_id", req.ActionID)
@@ -589,27 +583,78 @@ func (s *JournalService) ReportRemoteRollbackStep(ctx context.Context, req Repor
 		errMsg = new(*req.ErrorMessage)
 	}
 
-	lease, candidate, err := s.beginLeaseStep(token, tid, rid, actionID)
-	if err != nil {
-		return ReportRemoteRollbackStepResult{}, err
-	}
-
 	saveCtx, cancel := persistContext(ctx)
 	defer cancel()
 
+	now := time.Now().UTC()
+	newExpiresAt := now.Add(s.effectiveRollbackLeaseTTL())
+
 	var (
+		candidate     journalsqlc.Action
 		updatedRow    journalsqlc.Action
 		updatedRunRow journalsqlc.Run
+		leaseRow      journalsqlc.RollbackLease
 		hasDBUpdate   bool
 		runUpdated    bool
-		persistError  error
 	)
 
-	if status == RollbackStepRolledBack || status == RollbackStepFailed {
-		currentStatus := leaseCurrentStatus(lease)
-		persistError = s.repo.InTx(saveCtx, func(q journalsqlc.Querier) error {
-			var txErr error
+	if err := s.repo.InTx(saveCtx, func(q journalsqlc.Querier) error {
+		var txErr error
+		leaseRow, txErr = q.ExtendRollbackLease(saveCtx, journalsqlc.ExtendRollbackLeaseParams{
+			LeaseID:      leaseID,
+			RunID:        rid,
+			TenantID:     tid,
+			NewExpiresAt: pgtype.Timestamptz{Time: newExpiresAt, Valid: true},
+			Now:          pgtype.Timestamptz{Time: now, Valid: true},
+		})
+		if txErr != nil {
+			if db.IsNotFound(txErr) {
+				return notFoundError("rollback lease not found or expired")
+			}
 
+			return fmt.Errorf("extend rollback lease: %w", txErr)
+		}
+
+		runRow, txErr := q.GetRun(saveCtx, journalsqlc.GetRunParams{
+			ID:       rid,
+			TenantID: tid,
+		})
+		if txErr != nil {
+			if db.IsNotFound(txErr) {
+				return notFoundError("run not found")
+			}
+
+			return fmt.Errorf("get run for rollback step: %w", txErr)
+		}
+
+		actions, txErr := q.ListActionsByRun(saveCtx, rid)
+		if txErr != nil {
+			return fmt.Errorf("list actions for rollback step: %w", txErr)
+		}
+
+		found := false
+		for _, a := range actions {
+			if a.ID == aid {
+				candidate = a
+				found = true
+
+				break
+			}
+		}
+		if !found || candidate.Classification != string(policy.Reversible) {
+			return validationError("action_id is not a candidate for this rollback lease")
+		}
+		if leaseRow.TargetSeq.Valid && int64(candidate.SeqNum) <= leaseRow.TargetSeq.Int64 {
+			return validationError("action_id is not a candidate for this rollback lease")
+		}
+		if candidate.Status == ActionStatusRolledBack {
+			return conflictError("rollback step was already reported for this action")
+		}
+		if candidate.Status != ActionStatusExecuted && candidate.Status != ActionStatusRollbackFailed {
+			return validationError("action_id is not a candidate for this rollback lease")
+		}
+
+		if status == RollbackStepRolledBack || status == RollbackStepFailed {
 			switch status {
 			case RollbackStepRolledBack:
 				updatedRow, txErr = q.MarkActionRolledBack(saveCtx, candidate.ID)
@@ -620,32 +665,28 @@ func (s *JournalService) ReportRemoteRollbackStep(ctx context.Context, req Repor
 				})
 			}
 			if txErr != nil {
-				return txErr
+				return fmt.Errorf("record rollback step for action %s: %w", actionID, txErr)
 			}
 
 			hasDBUpdate = true
 
-			if status == RollbackStepFailed || currentStatus != RunStatusPartialRollback {
+			if status == RollbackStepFailed || runRow.Status != RunStatusPartialRollback {
 				updatedRunRow, txErr = q.UpdateRunStatus(saveCtx, journalsqlc.UpdateRunStatusParams{
 					ID:       rid,
 					Status:   RunStatusPartialRollback,
 					TenantID: tid,
 				})
 				if txErr != nil {
-					return txErr
+					return fmt.Errorf("update run status for rollback step: %w", txErr)
 				}
 
 				runUpdated = true
 			}
+		}
 
-			return nil
-		})
-	}
-
-	if persistError != nil {
-		s.abortLeaseStep(ctx, lease)
-
-		return ReportRemoteRollbackStepResult{}, fmt.Errorf("record rollback step for action %s: %w", actionID, persistError)
+		return nil
+	}); err != nil {
+		return ReportRemoteRollbackStepResult{}, err
 	}
 
 	if hasDBUpdate {
@@ -654,16 +695,6 @@ func (s *JournalService) ReportRemoteRollbackStep(ctx context.Context, req Repor
 
 	if runUpdated {
 		s.publishRun(saveCtx, s.hydrateRun(saveCtx, updatedRunRow))
-	}
-
-	expiresAt, leaseClosed, hasProgress, unlockFn := s.completeLeaseStep(lease, actionID, status, errMsg, runUpdated)
-	if leaseClosed {
-		if hasProgress {
-			s.markPartialRollback(saveCtx, tid, rid)
-		}
-		releaseRollbackAdvisoryLock(saveCtx, formatUUID(rid), unlockFn)
-
-		return ReportRemoteRollbackStepResult{}, conflictError("rollback lease closed during step execution")
 	}
 
 	s.recordRollbackMetric(status, candidate.AdapterName)
@@ -677,12 +708,12 @@ func (s *JournalService) ReportRemoteRollbackStep(ctx context.Context, req Repor
 			Status:       status,
 			ErrorMessage: errMsg,
 		},
-		LeaseExpiresAt: expiresAt,
+		LeaseExpiresAt: timestampToTime(leaseRow.ExpiresAt),
 	}, nil
 }
 
-// FinishRemoteRollback finalizes the run status based on the reported steps and
-// immediately releases the lease's advisory lock.
+// FinishRemoteRollback verifies and deletes the persistent rollback lease and
+// finalizes the run status from journal_db action rows.
 func (s *JournalService) FinishRemoteRollback(ctx context.Context, req FinishRemoteRollbackRequest) (RollbackResult, error) {
 	tid, err := parseUUID("tenant_id", req.TenantID)
 	if err != nil {
@@ -694,12 +725,7 @@ func (s *JournalService) FinishRemoteRollback(ctx context.Context, req FinishRem
 		return RollbackResult{}, err
 	}
 
-	token := strings.TrimSpace(req.LeaseToken)
-	if token == "" {
-		return RollbackResult{}, validationError("lease_token is required")
-	}
-
-	lease, err := s.claimLeaseForFinish(token, tid, rid)
+	leaseID, err := parseLeaseToken(req.LeaseToken)
 	if err != nil {
 		return RollbackResult{}, err
 	}
@@ -707,27 +733,147 @@ func (s *JournalService) FinishRemoteRollback(ctx context.Context, req FinishRem
 	canonicalRunID := formatUUID(rid)
 	saveCtx, cancel := persistContext(ctx)
 	defer cancel()
-	defer releaseRollbackAdvisoryLock(saveCtx, canonicalRunID, lease.unlock)
 
-	result := RollbackResult{
-		RunID:           canonicalRunID,
-		RunStatus:       lease.initialStatus,
-		RolledBackCount: lease.rolledBackCount,
-		SkippedCount:    lease.skippedCount,
-	}
+	now := time.Now().UTC()
 
-	switch {
-	case req.ErrorMessage != nil && strings.TrimSpace(*req.ErrorMessage) != "":
-		result.ErrorMessage = new(*req.ErrorMessage)
-	case lease.lastError != nil:
-		result.ErrorMessage = new(*lease.lastError)
-	}
+	var (
+		result          RollbackResult
+		failedCount     int32
+		targetSeq       *int32
+		updatedRunRow   journalsqlc.Run
+		runUpdated      bool
+		abortedNoChange bool
+	)
 
-	if req.Aborted && lease.rolledBackCount == 0 && lease.failedCount == 0 {
-		errText := ""
-		if result.ErrorMessage != nil {
-			errText = *result.ErrorMessage
+	if err := s.repo.InTx(saveCtx, func(q journalsqlc.Querier) error {
+		leaseRow, txErr := q.DeleteRollbackLease(saveCtx, journalsqlc.DeleteRollbackLeaseParams{
+			LeaseID:   leaseID,
+			RunID:     rid,
+			TenantID:  tid,
+			ExpiresAt: pgtype.Timestamptz{Time: now, Valid: true},
+		})
+		if txErr != nil {
+			if db.IsNotFound(txErr) {
+				return notFoundError("rollback lease not found or expired")
+			}
+
+			return fmt.Errorf("delete rollback lease: %w", txErr)
 		}
+
+		runRow, txErr := q.GetRun(saveCtx, journalsqlc.GetRunParams{
+			ID:       rid,
+			TenantID: tid,
+		})
+		if txErr != nil {
+			if db.IsNotFound(txErr) {
+				return notFoundError("run not found")
+			}
+
+			return fmt.Errorf("get run for finishing remote rollback: %w", txErr)
+		}
+
+		actions, txErr := q.ListActionsByRun(saveCtx, rid)
+		if txErr != nil {
+			return fmt.Errorf("list actions for finishing remote rollback: %w", txErr)
+		}
+
+		if leaseRow.TargetSeq.Valid {
+			targetSeq = new(int32(leaseRow.TargetSeq.Int64))
+		}
+
+		var (
+			rolledBackCount int32
+			skippedCount    int32
+			candidatesCount int
+			hasRemaining    bool
+			lastError       *string
+		)
+
+		for _, a := range actions {
+			if a.Classification != string(policy.Reversible) {
+				continue
+			}
+
+			if a.Status == ActionStatusExecuted || a.Status == ActionStatusRollbackFailed {
+				hasRemaining = true
+			}
+
+			if leaseRow.TargetSeq.Valid && int64(a.SeqNum) <= leaseRow.TargetSeq.Int64 {
+				continue
+			}
+
+			switch a.Status {
+			case ActionStatusRolledBack:
+				candidatesCount++
+				if !leaseRow.CreatedAt.Valid || (a.RolledBackAt.Valid && !a.RolledBackAt.Time.Before(leaseRow.CreatedAt.Time)) {
+					rolledBackCount++
+				}
+			case ActionStatusRollbackFailed:
+				candidatesCount++
+				failedCount++
+				if lastError == nil && a.ErrorMessage.Valid && strings.TrimSpace(a.ErrorMessage.String) != "" {
+					lastError = new(a.ErrorMessage.String)
+				}
+			case ActionStatusExecuted:
+				candidatesCount++
+				if !req.Aborted {
+					skippedCount++
+				}
+			}
+		}
+
+		result = RollbackResult{
+			RunID:           canonicalRunID,
+			RunStatus:       runRow.Status,
+			RolledBackCount: rolledBackCount,
+			SkippedCount:    skippedCount,
+		}
+
+		switch {
+		case req.ErrorMessage != nil && strings.TrimSpace(*req.ErrorMessage) != "":
+			result.ErrorMessage = new(*req.ErrorMessage)
+		case lastError != nil:
+			result.ErrorMessage = new(*lastError)
+		}
+
+		if req.Aborted && rolledBackCount == 0 && failedCount == 0 {
+			abortedNoChange = true
+
+			return nil
+		}
+
+		if !req.Aborted && leaseRow.TargetSeq.Valid && candidatesCount == 0 {
+			return nil
+		}
+
+		finalStatus := RunStatusRolledBack
+		if failedCount > 0 || skippedCount > 0 || req.Aborted || hasRemaining {
+			finalStatus = RunStatusPartialRollback
+		}
+
+		updatedRunRow, txErr = q.UpdateRunStatus(saveCtx, journalsqlc.UpdateRunStatusParams{
+			ID:       rid,
+			Status:   finalStatus,
+			TenantID: tid,
+		})
+		if txErr != nil {
+			return fmt.Errorf("update run status after remote rollback: %w", txErr)
+		}
+
+		result.RunStatus = updatedRunRow.Status
+		runUpdated = true
+
+		return nil
+	}); err != nil {
+		return RollbackResult{}, err
+	}
+
+	errText := ""
+	if result.ErrorMessage != nil {
+		errText = *result.ErrorMessage
+	}
+
+	if abortedNoChange {
 		s.publishRollbackEvent(
 			saveCtx,
 			formatUUID(tid),
@@ -737,7 +883,7 @@ func (s *JournalService) FinishRemoteRollback(ctx context.Context, req FinishRem
 			0,
 			0,
 			int(result.SkippedCount),
-			lease.targetSeq,
+			targetSeq,
 			errText,
 		)
 
@@ -749,45 +895,15 @@ func (s *JournalService) FinishRemoteRollback(ctx context.Context, req FinishRem
 		return result, nil
 	}
 
-	if !req.Aborted && lease.targetSeq != nil && len(lease.candidates) == 0 {
+	if !runUpdated {
 		return result, nil
 	}
 
-	finalStatus := RunStatusRolledBack
-
-	switch {
-	case lease.failedCount > 0 || lease.skippedCount > 0 || req.Aborted:
-		finalStatus = RunStatusPartialRollback
-	default:
-		remaining, remErr := s.repo.ListRollbackCandidates(saveCtx, rid)
-		if remErr != nil {
-			return RollbackResult{}, fmt.Errorf("list remaining rollback candidates: %w", remErr)
-		}
-
-		if len(remaining) > 0 {
-			finalStatus = RunStatusPartialRollback
-		}
-	}
-
-	updatedRunRow, err := s.repo.UpdateRunStatus(saveCtx, journalsqlc.UpdateRunStatusParams{
-		ID:       rid,
-		Status:   finalStatus,
-		TenantID: tid,
-	})
-	if err != nil {
-		return RollbackResult{}, fmt.Errorf("update run status after remote rollback: %w", err)
-	}
-
-	result.RunStatus = updatedRunRow.Status
 	s.publishRun(saveCtx, s.hydrateRun(saveCtx, updatedRunRow))
 
 	subject := events.SubjectRollbackCompleted
-	if lease.failedCount > 0 || req.Aborted {
+	if failedCount > 0 || req.Aborted {
 		subject = events.SubjectRollbackFailed
-	}
-	errText := ""
-	if result.ErrorMessage != nil {
-		errText = *result.ErrorMessage
 	}
 	s.publishRollbackEvent(
 		saveCtx,
@@ -796,9 +912,9 @@ func (s *JournalService) FinishRemoteRollback(ctx context.Context, req FinishRem
 		result.RunID,
 		result.RunStatus,
 		int(result.RolledBackCount),
-		int(lease.failedCount),
+		int(failedCount),
 		int(result.SkippedCount),
-		lease.targetSeq,
+		targetSeq,
 		errText,
 	)
 
@@ -813,56 +929,6 @@ func (s *JournalService) FinishRemoteRollback(ctx context.Context, req FinishRem
 	return result, nil
 }
 
-// CloseRollbackLeases stops all active remote rollback lease timers, marks any
-// leases with recorded progress as PARTIAL_ROLLBACK, and releases their
-// PostgreSQL advisory locks. Leases with an in-flight step release themselves
-// as soon as that step completes.
-func (s *JournalService) CloseRollbackLeases(ctx context.Context) {
-	type drainedLease struct {
-		tid         pgtype.UUID
-		rid         pgtype.UUID
-		hasProgress bool
-		unlock      func() error
-	}
-
-	var drained []drainedLease
-
-	s.leaseMu.Lock()
-	for token, lease := range s.rollbackLeases {
-		lease.mu.Lock()
-		if lease.timer != nil {
-			lease.timer.Stop()
-			lease.timer = nil
-		}
-		lease.closed = true
-		if !lease.inFlight {
-			drained = append(drained, drainedLease{
-				tid:         lease.tenantID,
-				rid:         lease.runID,
-				hasProgress: lease.rolledBackCount > 0 || lease.failedCount > 0,
-				unlock:      lease.unlock,
-			})
-		}
-		lease.mu.Unlock()
-		delete(s.rollbackLeases, token)
-	}
-	s.leaseMu.Unlock()
-
-	if len(drained) == 0 {
-		return
-	}
-
-	cleanupCtx, cancel := persistContext(ctx)
-	defer cancel()
-
-	for _, item := range drained {
-		if item.hasProgress {
-			s.markPartialRollback(cleanupCtx, item.tid, item.rid)
-		}
-		releaseRollbackAdvisoryLock(cleanupCtx, formatUUID(item.rid), item.unlock)
-	}
-}
-
 func (s *JournalService) effectiveRollbackLeaseTTL() time.Duration {
 	if s.rollbackLeaseTTL <= 0 {
 		return defaultRollbackLeaseTTL
@@ -871,234 +937,18 @@ func (s *JournalService) effectiveRollbackLeaseTTL() time.Duration {
 	return s.rollbackLeaseTTL
 }
 
-func (s *JournalService) beginLeaseStep(token string, tid, rid pgtype.UUID, actionID string) (*rollbackLease, journalsqlc.Action, error) {
-	s.leaseMu.Lock()
-	lease, ok := s.rollbackLeases[token]
-	if !ok {
-		s.leaseMu.Unlock()
-		return nil, journalsqlc.Action{}, notFoundError("rollback lease not found or expired")
+func parseLeaseToken(raw string) (pgtype.UUID, error) {
+	token := strings.TrimSpace(raw)
+	if token == "" {
+		return pgtype.UUID{}, validationError("lease_token is required")
 	}
 
-	lease.mu.Lock()
-	if lease.closed || lease.tenantID != tid || lease.runID != rid {
-		lease.mu.Unlock()
-		s.leaseMu.Unlock()
-
-		return nil, journalsqlc.Action{}, notFoundError("rollback lease not found or expired")
+	var id pgtype.UUID
+	if err := id.Scan(token); err != nil || !id.Valid {
+		return pgtype.UUID{}, notFoundError("rollback lease not found or expired")
 	}
 
-	if lease.inFlight {
-		lease.mu.Unlock()
-		s.leaseMu.Unlock()
-
-		return nil, journalsqlc.Action{}, conflictError("another rollback step is already in progress for this lease")
-	}
-
-	candidate, exists := lease.candidates[actionID]
-	if !exists {
-		lease.mu.Unlock()
-		s.leaseMu.Unlock()
-
-		return nil, journalsqlc.Action{}, validationError("action_id is not a candidate for this rollback lease")
-	}
-
-	if lease.reported[actionID] {
-		lease.mu.Unlock()
-		s.leaseMu.Unlock()
-
-		return nil, journalsqlc.Action{}, conflictError("rollback step was already reported for this action")
-	}
-
-	lease.inFlight = true
-	lease.mu.Unlock()
-	s.leaseMu.Unlock()
-
-	return lease, candidate, nil
-}
-
-func (s *JournalService) abortLeaseStep(ctx context.Context, lease *rollbackLease) {
-	lease.mu.Lock()
-	lease.inFlight = false
-	leaseClosed := lease.closed
-	hasProgress := lease.rolledBackCount > 0 || lease.failedCount > 0
-	tid, rid := lease.tenantID, lease.runID
-	unlockFn := lease.unlock
-	lease.mu.Unlock()
-
-	if leaseClosed {
-		cleanupCtx, cancel := persistContext(ctx)
-		defer cancel()
-
-		if hasProgress {
-			s.markPartialRollback(cleanupCtx, tid, rid)
-		}
-		releaseRollbackAdvisoryLock(cleanupCtx, formatUUID(rid), unlockFn)
-	}
-}
-
-func leaseCurrentStatus(lease *rollbackLease) string {
-	lease.mu.Lock()
-	defer lease.mu.Unlock()
-
-	return lease.currentStatus
-}
-
-func (s *JournalService) completeLeaseStep(
-	lease *rollbackLease,
-	actionID string,
-	status string,
-	errMsg *string,
-	runMarkedPartial bool,
-) (expiresAt time.Time, leaseClosed bool, hasProgress bool, unlockFn func() error) {
-	ttl := s.effectiveRollbackLeaseTTL()
-
-	lease.mu.Lock()
-	defer lease.mu.Unlock()
-
-	lease.reported[actionID] = true
-	if runMarkedPartial {
-		lease.currentStatus = RunStatusPartialRollback
-	}
-	switch status {
-	case RollbackStepRolledBack:
-		lease.rolledBackCount++
-	case RollbackStepFailed:
-		lease.failedCount++
-		if errMsg != nil {
-			lease.lastError = new(*errMsg)
-		}
-	case RollbackStepSkippedNoInverse, RollbackStepSkippedClientOnly:
-		lease.skippedCount++
-	}
-
-	lease.inFlight = false
-	if lease.closed {
-		return time.Time{}, true, lease.rolledBackCount > 0 || lease.failedCount > 0, lease.unlock
-	}
-
-	expiresAt = time.Now().UTC().Add(ttl)
-	lease.expiresAt = expiresAt
-	if lease.timer != nil {
-		lease.timer.Stop()
-	}
-	token := lease.token
-	lease.timer = time.AfterFunc(ttl, func() {
-		s.expireRollbackLease(token)
-	})
-
-	return expiresAt, false, false, nil
-}
-
-func (s *JournalService) claimLeaseForFinish(token string, tid, rid pgtype.UUID) (*rollbackLease, error) {
-	s.leaseMu.Lock()
-	lease, ok := s.rollbackLeases[token]
-	if !ok {
-		s.leaseMu.Unlock()
-		return nil, notFoundError("rollback lease not found or expired")
-	}
-
-	lease.mu.Lock()
-	if lease.closed || lease.tenantID != tid || lease.runID != rid {
-		lease.mu.Unlock()
-		s.leaseMu.Unlock()
-
-		return nil, notFoundError("rollback lease not found or expired")
-	}
-
-	if lease.inFlight {
-		lease.mu.Unlock()
-		s.leaseMu.Unlock()
-
-		return nil, conflictError("rollback step is currently in progress")
-	}
-
-	if lease.timer != nil {
-		lease.timer.Stop()
-		lease.timer = nil
-	}
-	lease.closed = true
-	delete(s.rollbackLeases, token)
-	lease.mu.Unlock()
-	s.leaseMu.Unlock()
-
-	return lease, nil
-}
-
-func (s *JournalService) expireRollbackLease(token string) {
-	s.leaseMu.Lock()
-	lease, ok := s.rollbackLeases[token]
-	if !ok {
-		s.leaseMu.Unlock()
-		return
-	}
-
-	lease.mu.Lock()
-	if lease.closed {
-		lease.mu.Unlock()
-		s.leaseMu.Unlock()
-		return
-	}
-
-	now := time.Now().UTC()
-	if now.Before(lease.expiresAt) {
-		lease.timer = time.AfterFunc(time.Until(lease.expiresAt), func() {
-			s.expireRollbackLease(token)
-		})
-		lease.mu.Unlock()
-		s.leaseMu.Unlock()
-		return
-	}
-
-	if lease.inFlight {
-		lease.timer = time.AfterFunc(rollbackLeaseBusyRetry, func() {
-			s.expireRollbackLease(token)
-		})
-		lease.mu.Unlock()
-		s.leaseMu.Unlock()
-		return
-	}
-
-	lease.closed = true
-	lease.timer = nil
-	delete(s.rollbackLeases, token)
-	hasProgress := lease.rolledBackCount > 0 || lease.failedCount > 0
-	tid, rid := lease.tenantID, lease.runID
-	unlockFn := lease.unlock
-	lease.mu.Unlock()
-	s.leaseMu.Unlock()
-
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), persistCleanupTimeout)
-	defer cancel()
-
-	canonicalRunID := formatUUID(rid)
-	if hasProgress {
-		s.markPartialRollback(cleanupCtx, tid, rid)
-	}
-	releaseRollbackAdvisoryLock(cleanupCtx, canonicalRunID, unlockFn)
-
-	slog.WarnContext(cleanupCtx, "expired remote rollback lease and released advisory lock",
-		slog.String("run_id", canonicalRunID),
-		slog.String("tenant_id", formatUUID(tid)),
-		slog.Bool("has_progress", hasProgress),
-	)
-}
-
-func (s *JournalService) markPartialRollback(ctx context.Context, tid, rid pgtype.UUID) {
-	updatedRunRow, err := s.repo.UpdateRunStatus(ctx, journalsqlc.UpdateRunStatusParams{
-		ID:       rid,
-		Status:   RunStatusPartialRollback,
-		TenantID: tid,
-	})
-	if err != nil {
-		slog.WarnContext(ctx, "failed to mark run as partial rollback",
-			slog.String("run_id", formatUUID(rid)),
-			slog.Any("error", err),
-		)
-
-		return
-	}
-
-	s.publishRun(ctx, s.hydrateRun(ctx, updatedRunRow))
+	return id, nil
 }
 
 func releaseRollbackAdvisoryLock(ctx context.Context, runID string, unlock func() error) {
@@ -1112,15 +962,6 @@ func releaseRollbackAdvisoryLock(ctx context.Context, runID string, unlock func(
 			slog.Any("error", err),
 		)
 	}
-}
-
-func newLeaseToken() (string, error) {
-	var b [rollbackLeaseTokenBytes]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("generate rollback lease token: %w", err)
-	}
-
-	return base64.RawURLEncoding.EncodeToString(b[:]), nil
 }
 
 func rollbackLockKey(runID pgtype.UUID) int64 {

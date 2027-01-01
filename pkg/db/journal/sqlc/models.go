@@ -27,6 +27,15 @@ type Action struct {
 	SnapshotsPrunedAt pgtype.Timestamptz `json:"snapshotsPrunedAt"`
 }
 
+type RollbackLease struct {
+	LeaseID   pgtype.UUID        `json:"leaseId"`
+	RunID     pgtype.UUID        `json:"runId"`
+	TenantID  pgtype.UUID        `json:"tenantId"`
+	TargetSeq null.Int64         `json:"targetSeq"`
+	ExpiresAt pgtype.Timestamptz `json:"expiresAt"`
+	CreatedAt pgtype.Timestamptz `json:"createdAt"`
+}
+
 type Run struct {
 	ID            pgtype.UUID        `json:"id"`
 	TenantID      pgtype.UUID        `json:"tenantId"`

@@ -1100,11 +1100,16 @@ func (q *Queries) RevokeSession(ctx context.Context, id pgtype.UUID) (int64, err
 const revokeSessionByRefreshTokenHash = `-- name: RevokeSessionByRefreshTokenHash :execrows
 UPDATE sessions
 SET revoked_at = NOW()
-WHERE refresh_token_hash = $1 AND revoked_at IS NULL
+WHERE refresh_token_hash = $1 AND user_id = $2 AND revoked_at IS NULL
 `
 
-func (q *Queries) RevokeSessionByRefreshTokenHash(ctx context.Context, refreshTokenHash string) (int64, error) {
-	result, err := q.db.Exec(ctx, revokeSessionByRefreshTokenHash, refreshTokenHash)
+type RevokeSessionByRefreshTokenHashParams struct {
+	RefreshTokenHash string      `json:"refreshTokenHash"`
+	UserID           pgtype.UUID `json:"userId"`
+}
+
+func (q *Queries) RevokeSessionByRefreshTokenHash(ctx context.Context, arg RevokeSessionByRefreshTokenHashParams) (int64, error) {
+	result, err := q.db.Exec(ctx, revokeSessionByRefreshTokenHash, arg.RefreshTokenHash, arg.UserID)
 	if err != nil {
 		return 0, err
 	}

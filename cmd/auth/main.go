@@ -210,6 +210,10 @@ func run() error {
 			authv1connect.AuthServiceAuthenticateBearerProcedure,
 			authv1connect.AuthServiceCountOrgMembersProcedure,
 		),
+		middleware.WithInternalProcedureCallers(map[string][]string{
+			authv1connect.AuthServiceAuthenticateBearerProcedure: {"gateway"},
+			authv1connect.AuthServiceCountOrgMembersProcedure:    {"billing"},
+		}),
 	)
 
 	router := bootstrap.NewServiceRouter(tel, authDB)

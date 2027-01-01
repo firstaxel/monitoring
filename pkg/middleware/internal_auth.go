@@ -223,6 +223,29 @@ func WithPublicProcedures(procedures ...string) InternalAuthOption {
 	}
 }
 
+// WithInternalProcedureCallers restricts exact Connect-Go procedures to the
+// specified verified X-Internal-Service caller names in AuthModeEnforced.
+// An empty slice for a configured procedure denies all callers.
+func WithInternalProcedureCallers(allowed map[string][]string) InternalAuthOption {
+	return func(a *internalAuthInterceptor) {
+		for proc, callers := range allowed {
+			trimmedProc := strings.TrimSpace(proc)
+			if trimmedProc == "" {
+				continue
+			}
+
+			set := make(map[string]struct{}, len(callers))
+			for _, caller := range callers {
+				if trimmedCaller := strings.TrimSpace(caller); trimmedCaller != "" {
+					set[trimmedCaller] = struct{}{}
+				}
+			}
+
+			a.procedureCallers[trimmedProc] = set
+		}
+	}
+}
+
 // WithInternalAuthMaxSkew overrides the allowed clock skew for timestamp checks.
 func WithInternalAuthMaxSkew(maxSkew time.Duration) InternalAuthOption {
 	return func(a *internalAuthInterceptor) {
@@ -242,13 +265,14 @@ func WithInternalAuthClock(now func() time.Time) InternalAuthOption {
 }
 
 type internalAuthInterceptor struct {
-	secret          string
-	mode            AuthMode
-	defaultTenantID string
-	maxSkew         time.Duration
-	now             func() time.Time
-	internalOnly    map[string]struct{}
-	public          map[string]struct{}
+	secret           string
+	mode             AuthMode
+	defaultTenantID  string
+	maxSkew          time.Duration
+	now              func() time.Time
+	internalOnly     map[string]struct{}
+	public           map[string]struct{}
+	procedureCallers map[string]map[string]struct{}
 }
 
 // InternalAuthInterceptor returns a Connect-Go interceptor verifying HMAC-SHA256
@@ -264,13 +288,14 @@ func InternalAuthInterceptor(secret string, mode AuthMode, defaultTenantID strin
 	}
 
 	a := &internalAuthInterceptor{
-		secret:          secret,
-		mode:            mode,
-		defaultTenantID: strings.TrimSpace(defaultTenantID),
-		maxSkew:         DefaultInternalAuthMaxSkew,
-		now:             time.Now,
-		internalOnly:    make(map[string]struct{}),
-		public:          make(map[string]struct{}),
+		secret:           secret,
+		mode:             mode,
+		defaultTenantID:  strings.TrimSpace(defaultTenantID),
+		maxSkew:          DefaultInternalAuthMaxSkew,
+		now:              time.Now,
+		internalOnly:     make(map[string]struct{}),
+		public:           make(map[string]struct{}),
+		procedureCallers: make(map[string]map[string]struct{}),
 	}
 
 	for _, opt := range opts {
@@ -344,6 +369,17 @@ func (a *internalAuthInterceptor) verify(
 	ctx = WithInternalService(ctx, serviceCaller)
 	if hasPrincipal {
 		ctx = WithPrincipal(ctx, principal)
+	}
+
+	if allowedCallers, ok := a.procedureCallers[procedure]; ok {
+		if _, allowed := allowedCallers[serviceCaller]; !allowed {
+			slog.WarnContext(ctx, "internal caller denied for procedure",
+				slog.String("procedure", procedure),
+				slog.String("caller", serviceCaller),
+			)
+
+			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("caller is not authorized for this procedure"))
+		}
 	}
 
 	if _, ok := a.internalOnly[procedure]; ok {
