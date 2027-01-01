@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"mime"
 	"mime/quotedprintable"
@@ -180,7 +181,10 @@ func (s *SMTPSender) Send(ctx context.Context, msg Message) error {
 	}
 
 	if err := client.Quit(); err != nil {
-		return fmt.Errorf("email: smtp QUIT failed: %w", err)
+		slog.WarnContext(ctx, "smtp QUIT failed after message acceptance",
+			slog.String("smtp_host", s.cfg.Host),
+			slog.Any("error", err),
+		)
 	}
 
 	return nil

@@ -193,21 +193,23 @@ func New(cfg Config, deps Dependencies) (*Gateway, error) {
 	rpcHandler = authenticator.CheckPolicyMiddleware(rpcHandler)
 	rpcHandler = canonicalPathGuard(rpcHandler)
 
-	webhookHandler := BodySizeLimit(StripeWebhookMaxBodyBytes, nil, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if billingWebhookProxy == nil {
-			respond.Error(r.Context(), w, http.StatusNotFound, "not found")
-			return
-		}
+	var webhookHandler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
 			respond.Error(r.Context(), w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
 		billingWebhookProxy.ServeHTTP(w, r)
-	}))
+	})
+	if billingWebhookProxy != nil {
+		webhookHandler = BodySizeLimit(StripeWebhookMaxBodyBytes, nil, false, webhookHandler)
+	} else {
+		webhookHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			respond.Error(r.Context(), w, http.StatusNotFound, "not found")
+		})
+	}
 
 	readyHandler := handler.Ready(readyPinger)
-	metricsHandler := deps.Telemetry.MetricsHandler()
 
 	dispatch := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -225,13 +227,6 @@ func New(cfg Config, deps Dependencies) (*Gateway, error) {
 				return
 			}
 			readyHandler.ServeHTTP(w, r)
-		case "/metrics":
-			if r.Method != http.MethodGet && r.Method != http.MethodHead {
-				w.Header().Set("Allow", "GET, HEAD")
-				respond.Error(r.Context(), w, http.StatusMethodNotAllowed, "method not allowed")
-				return
-			}
-			metricsHandler.ServeHTTP(w, r)
 		case stripeWebhookPath:
 			webhookHandler.ServeHTTP(w, r)
 		default:
@@ -251,15 +246,16 @@ func New(cfg Config, deps Dependencies) (*Gateway, error) {
 		}
 	})
 
-	// Preserve repository middleware order (RequestID -> Logger -> Recover) with
-	// StripInternalHeaders as the absolute outermost anti-spoofing layer.
+	// Preserve repository middleware order (RequestID -> Logger -> Recover),
+	// with SecurityHeaders outside RequestID so recovered panic 500s still
+	// carry security headers, and StripInternalHeaders outermost.
 	var root http.Handler = dispatch
 	root = CORS(allowlist, root)
 	root = ClientIPMiddleware(ipExtractor, root)
-	root = SecurityHeaders(ipExtractor, root)
 	root = middleware.Recover(root)
 	root = middleware.Logger(root)
 	root = middleware.RequestID(root)
+	root = SecurityHeaders(ipExtractor, root)
 	root = StripInternalHeaders(root)
 
 	return &Gateway{
@@ -288,11 +284,7 @@ func isKnownServicePath(p string) bool {
 }
 
 func isStreamingRequest(r *http.Request) bool {
-	if r.URL.Path == journalv1connect.RunServiceWatchRunProcedure {
-		return true
-	}
-	contentType := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
-	return strings.HasPrefix(contentType, "application/connect+")
+	return r.URL.Path == journalv1connect.RunServiceWatchRunProcedure
 }
 
 func canonicalPathGuard(next http.Handler) http.Handler {

@@ -762,6 +762,11 @@ func (s *NotificationService) ProcessEmailJob(ctx context.Context, job events.Em
 			s.tryRecordDeliveryAttempt(ctx, job.OrgID, job.DeliveryID, err)
 			return fmt.Errorf("lookup email notification channel: %w", err)
 		}
+		if channel.Kind != ChannelKindEmail {
+			kindErr := fmt.Errorf("notification channel kind %q is not email", channel.Kind)
+			s.tryRecordDeliveryAttempt(ctx, job.OrgID, job.DeliveryID, kindErr)
+			return kindErr
+		}
 
 		plaintext, err := secretbox.Decrypt(s.encryptionKey, channel.ConfigEncrypted)
 		if err != nil {

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -43,6 +44,49 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("2001::/32"),          // RFC 4380 Teredo tunneling.
 	netip.MustParsePrefix("2001:db8::/32"),      // RFC 3849 IPv6 documentation.
 	netip.MustParsePrefix("2002::/16"),          // RFC 3056 6to4 transition.
+}
+
+var sensitiveRedirectHeaders = []string{
+	"Authorization",
+	"Proxy-Authorization",
+	"Cookie",
+	"X-API-Key",
+	"API-Key",
+	"X-Auth-Token",
+	"Private-Token",
+}
+
+// IsSameOrigin reports whether a and b share the same scheme, host, and
+// effective port (defaulting to 80 for http and 443 for https).
+func IsSameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+
+	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+
+	return effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+
+	switch strings.ToLower(u.Scheme) {
+	case httpScheme:
+		return "80"
+	case httpsScheme:
+		return "443"
+	default:
+		return ""
+	}
 }
 
 // ValidateIP rejects IP addresses that target local, private, link-local,
@@ -132,6 +176,12 @@ func NewSSRFProtectedHTTPClient(allowPrivate bool) *http.Client {
 					if validateErr := ValidateIP(ip); validateErr != nil {
 						return validateErr
 					}
+				}
+			}
+
+			if len(via) > 0 && (!IsSameOrigin(req.URL, via[0].URL) || !IsSameOrigin(req.URL, via[len(via)-1].URL)) {
+				for _, header := range sensitiveRedirectHeaders {
+					req.Header.Del(header)
 				}
 			}
 

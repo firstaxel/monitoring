@@ -212,7 +212,10 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
+trap 'rm -rf "$TMP_DIR"' EXIT
+trap 'rm -rf "$TMP_DIR"; trap - EXIT HUP INT TERM; exit 129' HUP
+trap 'rm -rf "$TMP_DIR"; trap - EXIT HUP INT TERM; exit 130' INT
+trap 'rm -rf "$TMP_DIR"; trap - EXIT HUP INT TERM; exit 143' TERM
 
 ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE}"
 CHECKSUMS_PATH="${TMP_DIR}/checksums.txt"

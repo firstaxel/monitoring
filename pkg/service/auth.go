@@ -31,6 +31,7 @@ import (
 	"github.com/firstaxel/monitoring/pkg/apperr"
 	"github.com/firstaxel/monitoring/pkg/db"
 	authsqlc "github.com/firstaxel/monitoring/pkg/db/auth/sqlc"
+	emailpkg "github.com/firstaxel/monitoring/pkg/email"
 	"github.com/firstaxel/monitoring/pkg/events"
 	"github.com/firstaxel/monitoring/pkg/secretbox"
 )
@@ -893,6 +894,20 @@ func (s *AuthService) Register(ctx context.Context, req RegisterRequest) (Regist
 		return RegisterResult{}, err
 	}
 
+	verifyURL := s.appPublicURL + "/verify-email?token=" + url.QueryEscape(verifyToken)
+	publishBestEffort(ctx, s.eventBus(), formatUUID(orgRow.ID), events.SubjectJobsEmailSend, func(env events.Envelope) any {
+		return events.EmailJob{
+			Envelope: env,
+			To:       []string{email},
+			Template: emailpkg.TemplateVerifyEmail,
+			Data: map[string]any{
+				"action_url": verifyURL,
+				"org_name":   orgRow.Name,
+				"expires_in": formatExpiryDuration(s.cfg.EmailVerificationTTL),
+			},
+		}
+	})
+
 	slog.InfoContext(ctx, "user registered",
 		slog.String("user_id", formatUUID(userRow.ID)),
 		slog.String("org_id", formatUUID(orgRow.ID)),
@@ -1470,7 +1485,8 @@ func (s *AuthService) InviteMember(ctx context.Context, req InviteMemberRequest)
 		return InviteMemberResult{}, err
 	}
 
-	if _, err := s.repo.GetOrganizationByID(ctx, orgID); err != nil {
+	orgRow, err := s.repo.GetOrganizationByID(ctx, orgID)
+	if err != nil {
 		if db.IsNotFound(err) {
 			return InviteMemberResult{}, notFoundError("organization not found")
 		}
@@ -1509,6 +1525,21 @@ func (s *AuthService) InviteMember(ctx context.Context, req InviteMemberRequest)
 
 		return InviteMemberResult{}, fmt.Errorf("create invitation: %w", err)
 	}
+
+	inviteURL := s.appPublicURL + "/accept-invite?token=" + url.QueryEscape(rawToken)
+	publishBestEffort(ctx, s.eventBus(), formatUUID(row.OrgID), events.SubjectJobsEmailSend, func(env events.Envelope) any {
+		return events.EmailJob{
+			Envelope: env,
+			To:       []string{row.Email},
+			Template: emailpkg.TemplateOrgInvite,
+			Data: map[string]any{
+				"action_url": inviteURL,
+				"org_name":   orgRow.Name,
+				"role":       row.Role,
+				"expires_in": formatExpiryDuration(s.cfg.InvitationTTL),
+			},
+		}
+	})
 
 	slog.InfoContext(ctx, "member invited",
 		slog.String("org_id", formatUUID(row.OrgID)),
@@ -3447,6 +3478,28 @@ func defaultOrgName(name, email string) string {
 	}
 
 	return "Personal Workspace"
+}
+
+func formatExpiryDuration(d time.Duration) string {
+	if d <= 0 {
+		return ""
+	}
+	if d%(24*time.Hour) == 0 {
+		days := d / (24 * time.Hour)
+		if days == 1 {
+			return "1 day"
+		}
+		return fmt.Sprintf("%d days", days)
+	}
+	if d%time.Hour == 0 {
+		hours := d / time.Hour
+		if hours == 1 {
+			return "1 hour"
+		}
+		return fmt.Sprintf("%d hours", hours)
+	}
+
+	return d.Round(time.Minute).String()
 }
 
 func optionalNullString(raw string) null.String {

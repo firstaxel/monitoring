@@ -166,14 +166,15 @@ func run() error {
 	}
 
 	authSvc, err := service.NewAuthService(authDB, service.AuthConfig{
-		JWTSigningKey:      cfg.JWTSigningKey,
-		EncryptionKey:      encKey,
-		AppPublicURL:       cfg.AppPublicURL,
-		AllowSignup:        cfg.AllowSignup,
-		GitHubClientID:     cfg.GitHubClientID,
-		GitHubClientSecret: cfg.GitHubClientSecret,
-		GoogleClientID:     cfg.GoogleClientID,
-		GoogleClientSecret: cfg.GoogleClientSecret,
+		JWTSigningKey:               cfg.JWTSigningKey,
+		EncryptionKey:               encKey,
+		AppPublicURL:                cfg.AppPublicURL,
+		AllowSignup:                 cfg.AllowSignup,
+		RequireVerifiedEmailForKeys: authMode == middleware.AuthModeEnforced,
+		GitHubClientID:              cfg.GitHubClientID,
+		GitHubClientSecret:          cfg.GitHubClientSecret,
+		GoogleClientID:              cfg.GoogleClientID,
+		GoogleClientSecret:          cfg.GoogleClientSecret,
 	}, opts...)
 	if err != nil {
 		return fmt.Errorf("create auth service: %w", err)

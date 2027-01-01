@@ -150,7 +150,12 @@ func (h *PolicyHandler) ResolveConnectorSecret(
 	ctx context.Context,
 	req *connect.Request[policyv1.ResolveConnectorSecretRequest],
 ) (*connect.Response[policyv1.ResolveConnectorSecretResponse], error) {
-	orgID, err := requireOrgID(ctx, new(req.Msg.GetOrgId()))
+	rawOrgID := strings.TrimSpace(req.Msg.GetOrgId())
+	if rawOrgID == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("org_id is required"))
+	}
+
+	orgID, err := requireOrgID(ctx, new(rawOrgID))
 	if err != nil {
 		return nil, err
 	}

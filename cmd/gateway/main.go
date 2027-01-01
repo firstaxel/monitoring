@@ -5,8 +5,11 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -22,6 +25,7 @@ import (
 	"github.com/firstaxel/monitoring/pkg/log"
 	"github.com/firstaxel/monitoring/pkg/middleware"
 	"github.com/firstaxel/monitoring/pkg/ratelimit"
+	"github.com/firstaxel/monitoring/pkg/respond"
 	"github.com/firstaxel/monitoring/pkg/telemetry"
 )
 
@@ -29,6 +33,9 @@ const (
 	serviceName              = "gateway"
 	authClientTimeout        = 5 * time.Second
 	invalidationConsumerBase = "gateway_auth_invalidations"
+	defaultReadHeaderTimeout = 5 * time.Second
+	defaultIdleTimeout       = 60 * time.Second
+	defaultShutdownTimeout   = 10 * time.Second
 )
 
 func main() {
@@ -86,8 +93,10 @@ func run() error {
 			return fmt.Errorf("connect redis: %w", err)
 		}
 		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+			defer cancel()
 			if closeErr := redisClient.Close(); closeErr != nil {
-				slog.WarnContext(ctx, "failed to close redis client", slog.Any("error", closeErr))
+				slog.WarnContext(shutdownCtx, "failed to close redis client", slog.Any("error", closeErr))
 			}
 		}()
 		limiter = ratelimit.NewRedisLimiter(redisClient)
@@ -153,7 +162,100 @@ func run() error {
 		return fmt.Errorf("create gateway: %w", err)
 	}
 
-	return bootstrap.RunHTTPServer(ctx, cfg, serviceName, gw)
+	metricsAddr := strings.TrimSpace(cfg.GatewayMetricsAddr)
+	if metricsAddr == "" {
+		return bootstrap.RunHTTPServer(ctx, cfg, serviceName, gw)
+	}
+
+	serverCtx, cancelServer := context.WithCancel(ctx)
+	defer cancelServer()
+
+	metricsServer, metricsListener, err := startMetricsServer(serverCtx, metricsAddr, cfg, tel)
+	if err != nil {
+		return err
+	}
+
+	slog.InfoContext(ctx, "gateway metrics server listening",
+		slog.String("service", serviceName),
+		slog.String("addr", metricsListener.Addr().String()),
+	)
+
+	metricsResult := make(chan error, 1)
+	go func() {
+		err := metricsServer.Serve(metricsListener)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			cancelServer()
+		}
+		metricsResult <- err
+	}()
+
+	gwErr := bootstrap.RunHTTPServer(serverCtx, cfg, serviceName, gw)
+	metricsShutdownErr := shutdownMetricsServer(metricsServer, cfg.ShutdownTimeout)
+	metricsServeErr := <-metricsResult
+	if errors.Is(metricsServeErr, http.ErrServerClosed) {
+		metricsServeErr = nil
+	} else if metricsServeErr != nil {
+		metricsServeErr = fmt.Errorf("serve gateway metrics: %w", metricsServeErr)
+	}
+
+	return errors.Join(gwErr, metricsServeErr, metricsShutdownErr)
+}
+
+func startMetricsServer(ctx context.Context, addr string, cfg *bootstrap.Config, tel *telemetry.Provider) (*http.Server, net.Listener, error) {
+	readHeaderTimeout := defaultReadHeaderTimeout
+	if cfg.ReadTimeout > 0 && cfg.ReadTimeout < readHeaderTimeout {
+		readHeaderTimeout = cfg.ReadTimeout
+	}
+
+	metricsHandler := tel.MetricsHandler()
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/metrics" {
+			respond.Error(r.Context(), w, http.StatusNotFound, "not found")
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			respond.Error(r.Context(), w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		metricsHandler.ServeHTTP(w, r)
+	})
+
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       cfg.ReadTimeout,
+		WriteTimeout:      cfg.WriteTimeout,
+		IdleTimeout:       defaultIdleTimeout,
+	}
+
+	var lc net.ListenConfig
+	listener, err := lc.Listen(ctx, "tcp", addr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("listen gateway metrics server on %q: %w", addr, err)
+	}
+
+	return server, listener, nil
+}
+
+func shutdownMetricsServer(server *http.Server, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = defaultShutdownTimeout
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	if err := server.Shutdown(ctx); err != nil {
+		closeErr := server.Close()
+		if closeErr != nil {
+			closeErr = fmt.Errorf("close gateway metrics server: %w", closeErr)
+		}
+		return errors.Join(fmt.Errorf("shutdown gateway metrics server: %w", err), closeErr)
+	}
+
+	return nil
 }
 
 func memoryConsumerSuffix() string {
