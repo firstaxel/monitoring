@@ -919,7 +919,7 @@ func (s *BillingService) applyInvoicePaymentFailed(
 func (s *BillingService) loadSubscriptionAndPeriod(ctx context.Context, orgUUID pgtype.UUID) (Subscription, time.Time, time.Time, error) {
 	now := s.now().UTC()
 	row, err := s.repo.GetSubscriptionWithPlanByOrg(ctx, orgUUID)
-	if err == nil {
+	if err == nil && row.Status != billing.SubscriptionStatusCanceled {
 		sub := subscriptionFromJoinedRow(row)
 		var subStart, subEnd time.Time
 		if row.CurrentPeriodStart.Valid {
@@ -932,7 +932,7 @@ func (s *BillingService) loadSubscriptionAndPeriod(ctx context.Context, orgUUID 
 
 		return sub, start, end, nil
 	}
-	if !db.IsNotFound(err) {
+	if err != nil && !db.IsNotFound(err) {
 		return Subscription{}, time.Time{}, time.Time{}, fmt.Errorf("get subscription for org %s: %w", formatUUID(orgUUID), err)
 	}
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	null "github.com/aarondl/null/v9"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -120,17 +121,27 @@ func (s *JournalService) InterceptCall(ctx context.Context, req InterceptRequest
 	matchedAdapter := resolveAdapter(activeAdapters, toolName, args)
 	adapterName := matchedAdapter.Name()
 
+	startedAt := time.Now()
+	var res InterceptResult
+
 	switch decision.Classification {
 	case policy.ReadOnly:
-		return s.interceptReadOnly(ctx, formatUUID(tid), rid, toolName, adapterName, args, decision, forwardFn)
+		res, err = s.interceptReadOnly(ctx, formatUUID(tid), rid, toolName, adapterName, args, decision, forwardFn)
 	case policy.Reversible:
 		dryRun := req.DryRun || runRow.DryRun
 
-		return s.interceptReversible(ctx, formatUUID(tid), rid, toolName, matchedAdapter, args, decision, dryRun, forwardFn)
+		res, err = s.interceptReversible(ctx, formatUUID(tid), rid, toolName, matchedAdapter, args, decision, dryRun, forwardFn)
 	default:
 		// Fail-closed: IRREVERSIBLE or any unrecognized classification is blocked.
-		return s.interceptIrreversible(ctx, formatUUID(tid), rid, toolName, adapterName, args, decision)
+		res, err = s.interceptIrreversible(ctx, formatUUID(tid), rid, toolName, adapterName, args, decision)
 	}
+
+	if err == nil {
+		s.recordActionMetric(res.Action.Classification, res.Action.Status, res.Action.AdapterName)
+		s.recordInterceptDurationMetric(res.Action.AdapterName, res.Action.Classification, time.Since(startedAt))
+	}
+
+	return res, err
 }
 
 func (s *JournalService) interceptIrreversible(

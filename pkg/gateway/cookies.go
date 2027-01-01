@@ -117,6 +117,7 @@ func (b *CookieBridge) Middleware(next http.Handler) http.Handler {
 			// Ensure upstream returns uncompressed JSON so the bridge can strip
 			// refresh tokens without decoding arbitrary encodings.
 			r.Header.Set("Accept-Encoding", "identity")
+			r.Header.Set("Connect-Accept-Encoding", "identity")
 		}
 
 		r = r.WithContext(context.WithValue(r.Context(), cookieBridgeContextKey{}, state))
@@ -331,7 +332,9 @@ func injectRefreshTokenJSON(r *http.Request, refreshToken string) error {
 	if hasNonEmptyStringField(obj, "refreshToken") || hasNonEmptyStringField(obj, "refresh_token") {
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 		r.ContentLength = int64(len(raw))
+		r.TransferEncoding = nil
 		r.Header.Set("Content-Length", strconv.Itoa(len(raw)))
+		r.Header.Del("Transfer-Encoding")
 		return nil
 	}
 
@@ -343,6 +346,7 @@ func injectRefreshTokenJSON(r *http.Request, refreshToken string) error {
 
 	r.Body = io.NopCloser(bytes.NewReader(updated))
 	r.ContentLength = int64(len(updated))
+	r.TransferEncoding = nil
 	r.Header.Set("Content-Length", strconv.Itoa(len(updated)))
 	r.Header.Del("Transfer-Encoding")
 	return nil

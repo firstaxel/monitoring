@@ -75,6 +75,7 @@ type Config struct {
 	OTELExporterOTLPEndpoint string        `env:"OTEL_EXPORTER_OTLP_ENDPOINT"`
 	OTELExporterOTLPInsecure bool          `env:"OTEL_EXPORTER_OTLP_INSECURE,default=false"`
 	WorkerHealthAddr         string        `env:"WORKER_HEALTH_ADDR,default=:8081"`
+	GatewayMetricsAddr       string        `env:"GATEWAY_METRICS_ADDR"`
 	TargetDatabaseURL        string        `env:"TARGET_DATABASE_URL"`
 	PolicyFile               string        `env:"POLICY_FILE"`
 	AgentUndoDBPath          string        `env:"AGENT_UNDO_DB_PATH"`

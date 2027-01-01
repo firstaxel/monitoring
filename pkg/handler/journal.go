@@ -25,10 +25,28 @@ type JournalService interface {
 	ListAdapters() []adapter.Info
 }
 
+// StreamMetrics tracks active streaming RPC connections on JournalHandler.
+type StreamMetrics interface {
+	IncActiveStreams()
+	DecActiveStreams()
+}
+
+// JournalHandlerOption configures optional behavior on JournalHandler.
+type JournalHandlerOption func(*JournalHandler)
+
+// WithStreamMetrics installs an optional StreamMetrics gauge tracker for
+// WatchRun streams.
+func WithStreamMetrics(metrics StreamMetrics) JournalHandlerOption {
+	return func(h *JournalHandler) {
+		h.streamMetrics = metrics
+	}
+}
+
 // JournalHandler implements journal.v1.RunService over Connect-Go.
 type JournalHandler struct {
 	svc             JournalService
 	defaultTenantID string
+	streamMetrics   StreamMetrics
 }
 
 var (
@@ -37,11 +55,18 @@ var (
 )
 
 // NewJournalHandler creates a JournalHandler backed by svc with the given default tenant ID.
-func NewJournalHandler(svc JournalService, defaultTenantID string) *JournalHandler {
-	return &JournalHandler{
+func NewJournalHandler(svc JournalService, defaultTenantID string, opts ...JournalHandlerOption) *JournalHandler {
+	h := &JournalHandler{
 		svc:             svc,
 		defaultTenantID: defaultTenantID,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
+	}
+
+	return h
 }
 
 // ListRuns returns paginated runs with action summary counts.
@@ -132,6 +157,11 @@ func (h *JournalHandler) WatchRun(
 		return toConnectError(ctx, err)
 	}
 	defer unsubscribe()
+
+	if h.streamMetrics != nil {
+		h.streamMetrics.IncActiveStreams()
+		defer h.streamMetrics.DecActiveStreams()
+	}
 
 	// Emit the current run snapshot immediately after subscribing so HTTP
 	// response headers flush right away and Connect/gRPC clients do not block

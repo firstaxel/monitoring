@@ -27,8 +27,13 @@ services:
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:5173}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-true}
+      # Manual `--profile platform` runs require NATS_URL=nats://nats:4222,
+      # REDIS_URL=redis://redis:6379, and SMTP_HOST=mailpit in .env
+      # (scripts/install-server.sh configures these automatically).
       REDIS_URL: ${REDIS_URL:-}
       NATS_URL: ${NATS_URL:-}
+      # Internal-only metrics listener (intentionally not published to host ports).
+      GATEWAY_METRICS_ADDR: ${GATEWAY_METRICS_ADDR:-:9091}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       OTEL_EXPORTER_OTLP_INSECURE: ${OTEL_EXPORTER_OTLP_INSECURE:-false}
     depends_on:

@@ -511,6 +511,10 @@ func singleHeaderValue(header http.Header, name string, required bool) (string, 
 }
 
 func checkTimestampSkew(ts, nowUnix int64, maxSkew time.Duration) error {
+	if ts <= 0 {
+		return errors.New("middleware: internal timestamp must be positive")
+	}
+
 	maxSkewSec := int64(math.Ceil(maxSkew.Seconds()))
 	if maxSkewSec < 0 {
 		maxSkewSec = 0

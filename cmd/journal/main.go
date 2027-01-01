@@ -272,6 +272,7 @@ func run() error {
 		policyClient,
 		registry,
 		service.WithJournalEventBus(bus),
+		service.WithJournalMetrics(tel),
 		service.WithQuotaEnforcer(quotaEnforcer),
 		service.WithDisableServerLocalAdapters(multiTenantLocked),
 	)
@@ -287,7 +288,7 @@ func run() error {
 	router := bootstrap.NewServiceRouter(tel, journalDB)
 
 	journalPath, journalHTTPHandler := journalv1connect.NewRunServiceHandler(
-		handler.NewJournalHandler(journalSvc, cfg.DefaultTenantID),
+		handler.NewJournalHandler(journalSvc, cfg.DefaultTenantID, handler.WithStreamMetrics(tel)),
 		handlerOpts,
 	)
 	router.Mount(journalPath, bootstrap.ClearStreamWriteDeadline(journalv1connect.RunServiceWatchRunProcedure, journalHTTPHandler))

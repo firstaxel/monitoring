@@ -167,6 +167,11 @@ From a source checkout, you can also run Compose directly:
 ```bash
 cp .env.example .env
 # Populate JWT_SIGNING_KEY, ENCRYPTION_KEY, INTERNAL_AUTH_SECRET, etc.
+# When running with --profile platform manually, also set:
+#   NATS_URL=nats://nats:4222
+#   REDIS_URL=redis://redis:6379
+#   SMTP_HOST=mailpit
+# (scripts/install-server.sh sets these automatically.)
 docker compose --profile platform up -d --build
 # or with kiri:
 kiri compose --profile platform up -d --build
@@ -218,7 +223,7 @@ Environment variables are loaded from `.env` when present (process environment t
 ```bash
 make format   # gofmt + goimports
 make lint     # golangci-lint
-make build    # compile bin/monitoring and bin/agent-undo
+make build    # compile all 9 binaries (gateway, auth, policy, journal, notification, billing, worker, agent-undo, monitoring)
 make test     # run tests with -race
 ```
 

@@ -140,6 +140,13 @@ type RecordRemoteActionRequest struct {
 	ErrorMessage    *string
 }
 
+// JournalMetrics records domain metrics for intercepted actions and rollbacks.
+type JournalMetrics interface {
+	RecordAction(classification, status, adapter string)
+	RecordInterceptDuration(adapter, classification string, d time.Duration)
+	RecordRollback(status, adapter string)
+}
+
 // JournalService owns run lifecycle, action interception, rollback execution,
 // live WatchRun subscriptions, and journal queries backed exclusively by
 // journal_db.
@@ -148,6 +155,7 @@ type JournalService struct {
 	policies                   PolicyProvider
 	adapters                   *adapter.Registry
 	notifier                   runEventNotifier
+	metrics                    JournalMetrics
 	instanceID                 string
 	disableServerLocalAdapters atomic.Bool
 
@@ -198,6 +206,14 @@ func WithJournalEventBus(bus events.Bus) JournalOption {
 		s.busMu.Lock()
 		s.bus = bus
 		s.busMu.Unlock()
+	}
+}
+
+// WithJournalMetrics installs an optional JournalMetrics collector for
+// action, intercept-duration, and rollback Prometheus metrics.
+func WithJournalMetrics(metrics JournalMetrics) JournalOption {
+	return func(s *JournalService) {
+		s.metrics = metrics
 	}
 }
 
@@ -393,6 +409,7 @@ func (s *JournalService) RecordRemoteAction(ctx context.Context, req RecordRemot
 		return Action{}, err
 	}
 
+	s.recordActionMetric(action.Classification, action.Status, action.AdapterName)
 	s.publishAction(saveCtx, action)
 	s.publishActionRecordedEvent(saveCtx, formatUUID(tid), action)
 
@@ -404,9 +421,7 @@ func isValidActionStatus(status string) bool {
 	case ActionStatusExecuted,
 		ActionStatusBlocked,
 		ActionStatusDryRun,
-		ActionStatusFailed,
-		ActionStatusRolledBack,
-		ActionStatusRollbackFailed:
+		ActionStatusFailed:
 		return true
 	default:
 		return false
@@ -762,6 +777,30 @@ func (s *JournalService) eventBus() events.Bus {
 	defer s.busMu.RUnlock()
 
 	return s.bus
+}
+
+func (s *JournalService) recordActionMetric(classification, status, adapterName string) {
+	if s.metrics == nil {
+		return
+	}
+
+	s.metrics.RecordAction(classification, status, adapterName)
+}
+
+func (s *JournalService) recordInterceptDurationMetric(adapterName, classification string, d time.Duration) {
+	if s.metrics == nil {
+		return
+	}
+
+	s.metrics.RecordInterceptDuration(adapterName, classification, d)
+}
+
+func (s *JournalService) recordRollbackMetric(status, adapterName string) {
+	if s.metrics == nil {
+		return
+	}
+
+	s.metrics.RecordRollback(status, adapterName)
 }
 
 func (s *JournalService) publishActionRecordedEvent(ctx context.Context, tenantID string, action Action) {

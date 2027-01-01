@@ -27,6 +27,7 @@ const (
 	defaultRESTTimeout   = 30 * time.Second
 	defaultAuthHeader    = "Authorization"
 	maxRESTResponseBytes = int64(10 << 20) // 10 MiB
+	maxRESTRedirects     = 10
 	maxErrorBodySnippet  = 256
 	maxRetryAfterSeconds = int64(math.MaxInt64 / time.Second)
 )
@@ -497,6 +498,9 @@ func (r *REST) doRequest(
 	if client == nil {
 		client = &http.Client{Timeout: defaultRESTTimeout}
 	}
+	if authValue != "" && strings.TrimSpace(authHeader) != "" {
+		client = withCrossOriginHeaderStrip(client, authHeader)
+	}
 
 	return retry.DoValue(ctx, func(ctx context.Context) (restResponse, error) {
 		var bodyReader io.Reader
@@ -559,6 +563,28 @@ func (r *REST) doRequest(
 
 		return restResponse{}, statusErr
 	}, retry.WithRetryIf(shouldRetryRESTError))
+}
+
+func withCrossOriginHeaderStrip(base *http.Client, authHeader string) *http.Client {
+	wrapped := *base
+	prevCheck := base.CheckRedirect
+	wrapped.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if prevCheck != nil {
+			if err := prevCheck(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= maxRESTRedirects {
+			return fmt.Errorf("rest adapter: stopped after %d redirects", maxRESTRedirects)
+		}
+
+		if len(via) > 0 && (!netutil.IsSameOrigin(req.URL, via[0].URL) || !netutil.IsSameOrigin(req.URL, via[len(via)-1].URL)) {
+			req.Header.Del(authHeader)
+		}
+
+		return nil
+	}
+
+	return &wrapped
 }
 
 func shouldRetryRESTError(err error) bool {

@@ -20,10 +20,11 @@ const defaultRedisRateLimitPrefix = "ratelimit:"
 // own lockout window.
 var slidingWindowScript = redis.NewScript(`
 local key = KEYS[1]
-local now = tonumber(ARGV[1])
-local window = tonumber(ARGV[2])
-local limit = tonumber(ARGV[3])
-local member = ARGV[4]
+local t = redis.call("TIME")
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local window = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+local member = ARGV[3]
 local cutoff = now - window
 
 redis.call("ZREMRANGEBYSCORE", key, "-inf", cutoff)
@@ -107,7 +108,6 @@ func (r *RedisLimiter) Allow(ctx context.Context, key string, limit int, window 
 		ctx,
 		r.client,
 		[]string{r.keyPrefix + strings.TrimSpace(key)},
-		nowMS,
 		windowMS,
 		limit,
 		member,

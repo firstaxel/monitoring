@@ -224,6 +224,7 @@ func (s *JournalService) rollback(ctx context.Context, tenantID, runID string, t
 		actionID := formatUUID(candidate.ID)
 
 		if !hasInversePlan(candidate.InversePlanJson) {
+			s.recordRollbackMetric(RollbackStepSkippedNoInverse, candidate.AdapterName)
 			result.SkippedCount++
 			result.Steps = append(result.Steps, RollbackStepResult{
 				ActionID:    actionID,
@@ -237,6 +238,7 @@ func (s *JournalService) rollback(ctx context.Context, tenantID, runID string, t
 		}
 
 		if s.disableServerLocalAdapters.Load() && candidate.AdapterName == clientOnlyFilesystemAdapter {
+			s.recordRollbackMetric(RollbackStepSkippedClientOnly, candidate.AdapterName)
 			result.SkippedCount++
 			result.Steps = append(result.Steps, RollbackStepResult{
 				ActionID:     actionID,
@@ -276,6 +278,7 @@ func (s *JournalService) rollback(ctx context.Context, tenantID, runID string, t
 			return RollbackResult{}, fmt.Errorf("mark action %s rolled back: %w", actionID, markErr)
 		}
 
+		s.recordRollbackMetric(RollbackStepRolledBack, candidate.AdapterName)
 		result.RolledBackCount++
 		result.Steps = append(result.Steps, RollbackStepResult{
 			ActionID:    actionID,
@@ -392,6 +395,7 @@ func (s *JournalService) recordRollbackFailure(
 		return RollbackResult{}, fmt.Errorf("update run status to partial rollback: %w", err)
 	}
 
+	s.recordRollbackMetric(RollbackStepFailed, candidate.AdapterName)
 	s.publishAction(saveCtx, actionFromRow(failedActionRow))
 	s.publishRun(saveCtx, s.hydrateRun(saveCtx, updatedRunRow))
 
@@ -661,6 +665,8 @@ func (s *JournalService) ReportRemoteRollbackStep(ctx context.Context, req Repor
 
 		return ReportRemoteRollbackStepResult{}, conflictError("rollback lease closed during step execution")
 	}
+
+	s.recordRollbackMetric(status, candidate.AdapterName)
 
 	return ReportRemoteRollbackStepResult{
 		Step: RollbackStepResult{
